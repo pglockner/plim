@@ -32,6 +32,24 @@ pub enum OutputVerbosity {
     SuperMinimal,
 }
 
+impl OutputVerbosity {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Normal => Self::Minimal,
+            Self::Minimal => Self::SuperMinimal,
+            Self::SuperMinimal => Self::Normal,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Minimal => "minimal",
+            Self::SuperMinimal => "single-line",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SeekSpec {
     Delta(f64),
@@ -190,6 +208,15 @@ impl Args {
         }
     }
 
+    pub fn configured_cover_mode(&self) -> CoverMode {
+        if self.no_cover {
+            CoverMode::None
+        } else {
+            self.cover
+        }
+    }
+
+    #[cfg(test)]
     pub fn effective_cover_mode(&self) -> CoverMode {
         if self.no_cover {
             return CoverMode::None;

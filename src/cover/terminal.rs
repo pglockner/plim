@@ -22,6 +22,9 @@ pub fn detect_protocol() -> TerminalGraphics {
     }
 
     let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+    if term == "dumb" {
+        return TerminalGraphics::None;
+    }
     let term_program = std::env::var("TERM_PROGRAM")
         .unwrap_or_default()
         .to_ascii_lowercase();

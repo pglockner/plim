@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use cpal::traits::StreamTrait;
 use rtrb::Producer;
 
 use crate::audio::{AudioOutput, AudioResampler, PlaybackState, remap_channels};
@@ -90,10 +91,10 @@ fn main() -> ExitCode {
     };
 
     let playlist = Playlist::new(tracks, args.shuffle, args.loop_playback);
-    let cover_mode = if args.stdio_ipc && args.cover == CoverMode::Terminal {
+    let cover_mode = if args.stdio_ipc && args.configured_cover_mode() == CoverMode::Terminal {
         CoverMode::None
     } else {
-        args.effective_cover_mode()
+        args.configured_cover_mode()
     };
     let verbosity = args.output_verbosity();
 
@@ -241,21 +242,22 @@ fn run_player(
 
     let mut volume = opts.initial_volume;
     let mut muted = false;
+    let mut verbosity = opts.verbosity;
     let mut pending_start = opts.initial_start;
     let mut any_played = false;
     let mut track_count = 0usize;
 
     if !opts.stdio_ipc {
-        ui::print_app_banner(opts.verbosity);
+        ui::print_app_banner(verbosity);
     }
 
     while let Some(path) = playlist.current().map(Path::to_path_buf) {
         if !opts.stdio_ipc
             && track_count > 0
-            && opts.verbosity != OutputVerbosity::SuperMinimal
+            && verbosity != OutputVerbosity::SuperMinimal
             && (!io::stdout().is_terminal() || ui::is_foreground_tty())
         {
-            ui::write_line("");
+            ui::print_divider();
         }
         track_count += 1;
 
@@ -264,6 +266,7 @@ fn run_player(
             &path,
             &mut playlist,
             &opts,
+            &mut verbosity,
             &mut volume,
             &mut muted,
             start_at,
@@ -310,14 +313,6 @@ fn run_player(
         }
     }
 
-    if !opts.stdio_ipc
-        && opts.verbosity == OutputVerbosity::SuperMinimal
-        && any_played
-        && (!io::stdout().is_terminal() || ui::is_foreground_tty())
-    {
-        ui::write_line("");
-    }
-
     stop_stdio.store(true, Ordering::Relaxed);
     stop_input.store(true, Ordering::Relaxed);
     if let Some(handle) = input_thread {
@@ -345,6 +340,7 @@ fn play_track(
     path: &Path,
     playlist: &mut Playlist,
     opts: &PlayerOptions,
+    verbosity: &mut OutputVerbosity,
     volume: &mut u16,
     muted: &mut bool,
     start_secs: Option<f64>,
@@ -358,11 +354,17 @@ fn play_track(
     let mut decoder = TrackDecoder::open(path)?;
     let track_info = decoder.info.clone();
 
-    let cover_art = if opts.cover_mode == CoverMode::None {
-        None
-    } else {
-        cover::load_cover_art(path, track_info.embedded_cover.as_ref())
+    let need_cover_now = match opts.cover_mode {
+        CoverMode::None => false,
+        CoverMode::Window => true,
+        CoverMode::Terminal => *verbosity == OutputVerbosity::Normal,
     };
+    let mut cover_art = if need_cover_now {
+        cover::load_cover_art(path, track_info.embedded_cover.as_ref())
+    } else {
+        None
+    };
+    let mut cover_loaded = need_cover_now;
 
     let (audio_stream, ao_info, state, producer) =
         AudioOutput::open(track_info.sample_rate, *volume)?.into_parts();
@@ -405,7 +407,7 @@ fn play_track(
     );
 
     match opts.cover_mode {
-        CoverMode::Terminal if !opts.stdio_ipc => {
+        CoverMode::Terminal if !opts.stdio_ipc && *verbosity == OutputVerbosity::Normal => {
             if let Some(art) = &cover_art {
                 cover::terminal::render_inline(art);
             }
@@ -426,7 +428,7 @@ fn play_track(
             &track_info,
             cover_art.as_ref(),
             &ao_info,
-            opts.verbosity,
+            *verbosity,
         );
     }
 
@@ -454,7 +456,7 @@ fn play_track(
     });
 
     let short_label = ui::track_short_label(path, &track_info);
-    let mut status = StatusLine::new(opts.verbosity, short_label, playlist.index(), playlist.len());
+    let mut status = StatusLine::new(*verbosity, short_label, playlist.index(), playlist.len());
     let osd_duration = Duration::from_millis(1500);
     let mut last_title = String::new();
     let mut was_foreground = terminal_guard
@@ -565,6 +567,50 @@ fn play_track(
                         osd_duration,
                     );
                 }
+                Ok(Command::CycleView) => {
+                    if !opts.stdio_ipc {
+                        let next_mode = verbosity.next();
+                        *verbosity = next_mode;
+                        status.hide_help();
+                        status.finish(true);
+                        ui::print_divider();
+
+                        if next_mode == OutputVerbosity::Normal
+                            && opts.cover_mode == CoverMode::Terminal
+                        {
+                            if !cover_loaded {
+                                cover_art = cover::load_cover_art(
+                                    path,
+                                    track_info.embedded_cover.as_ref(),
+                                );
+                                cover_loaded = true;
+                            }
+                            if let Some(art) = &cover_art {
+                                cover::terminal::render_inline(art);
+                            }
+                        }
+
+                        if next_mode != OutputVerbosity::SuperMinimal
+                            && (!io::stdout().is_terminal() || ui::is_foreground_tty())
+                        {
+                            ui::print_track_header(
+                                path,
+                                playlist.index(),
+                                playlist.len(),
+                                &track_info,
+                                cover_art.as_ref(),
+                                &ao_info,
+                                next_mode,
+                            );
+                        }
+
+                        status.set_verbosity(next_mode);
+                        status.show_transient(
+                            format!("View: {}", next_mode.label()),
+                            osd_duration,
+                        );
+                    }
+                }
                 Ok(Command::ToggleHelp) => {
                     if !opts.stdio_ipc {
                         status.toggle_help();
@@ -576,7 +622,11 @@ fn play_track(
                         status.finish(true);
                         guard.suspend();
                         fg_input_enabled.store(false, Ordering::Release);
+                        // Pause the underlying OS audio stream before stopping the process so
+                        // CoreAudio/ALSA doesn't hit an xrun while suspended.
+                        let _ = audio_stream.pause();
                         ui::raise_sigtstp();
+                        let _ = audio_stream.play();
 
                         let fg_now = guard.sync_foreground();
                         fg_input_enabled.store(fg_now, Ordering::Release);
@@ -629,7 +679,7 @@ fn play_track(
     let _ = decode_thread.join();
     drop(audio_stream);
     if !opts.stdio_ipc {
-        status.finish(opts.verbosity != OutputVerbosity::SuperMinimal);
+        status.finish(true);
     }
 
     Ok(outcome.unwrap_or(TrackOutcome::Quit))

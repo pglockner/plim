@@ -261,6 +261,7 @@ fn map_winit_key(event: &KeyEvent, modifiers: ModifiersState) -> Option<Command>
             "m" | "M" => Some(Command::ToggleMute),
             "<" | "," => Some(Command::PrevTrack),
             ">" | "." => Some(Command::NextTrack),
+            "v" | "V" => Some(Command::CycleView),
             "q" | "Q" => Some(Command::Quit),
             _ => None,
         },

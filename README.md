@@ -76,7 +76,7 @@ Directories are scanned recursively and played in natural order (`2 - Track.flac
 
 - **Default:** Inline cover art (when supported), a stylized italic title line (`♪  Title — Artist`), `mpv`-style codec/image/AO lines, full-width single-column `File tags:`, and a live `A: HH:MM:SS / HH:MM:SS (X%)` progress line. Uses subtle theme-native ANSI styling (automatically disabled when `NO_COLOR` is set or stdout is not a TTY).
 - **Minimal (`-q`, `--minimal`, `--quiet`):** Stylized title line (`♪  Title — Artist`) plus the live progress line (suppresses tags, codec/AO info, and inline terminal cover art).
-- **Super-minimal (`-Q`, `--super-minimal`, `--single-line`):** One single line updated in place across the entire session (`▶ Artist - Title [1/8]  00:00:11 / 00:04:32 (4%)`).
+- **Super-minimal (`-Q`, `--super-minimal`, `--single-line`):** One compact line per track updated in place (`▶ Artist - Title [1/8]  00:00:11 / 00:04:32 (4%)`).
 
 ### CLI Flags
 
@@ -85,7 +85,7 @@ Directories are scanned recursively and played in natural order (`2 - Track.flac
 | `--cover <terminal\|window\|none>` | Cover art display mode (default: `terminal`) |
 | `--no-cover` | Disable cover art (shorthand for `--cover=none`) |
 | `-q`, `--minimal`, `--quiet` | Minimal output (track header + progress line only) |
-| `-Q`, `--super-minimal`, `--single-line` | Single-line in-place output across the entire session |
+| `-Q`, `--super-minimal`, `--single-line` | One compact line per track updated in place |
 | `--shuffle` | Shuffle the playback queue |
 | `--loop` | Loop playback at the end of the queue |
 | `--volume <0-150>` | Initial playback volume percentage (default: `100`) |
@@ -107,6 +107,7 @@ Works identically whether your terminal or the `--cover=window` cover window has
 | `m` | Toggle mute |
 | `<` / `,` | Previous track |
 | `>` / `.` / `Enter` | Next track |
+| `v` | Cycle view mode (`normal` → `minimal` → `single-line`) |
 | `?` | Toggle dismissable inline keybindings help without interrupting playback |
 | `Ctrl+Z` | Suspend cleanly (`bg` continues playing in background; `fg` re-attaches controls) |
 | `q` / `Esc` / `Ctrl+C` | Quit cleanly (`Esc` dismisses `?` help first if open) |

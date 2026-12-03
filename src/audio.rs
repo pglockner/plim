@@ -190,8 +190,20 @@ impl AudioOutput {
         let state = Arc::new(PlaybackState::new(initial_volume, out_rate));
         let cb_state = Arc::clone(&state);
 
-        let err_fn = |err| {
-            eprintln!("\r\nAudio stream error: {err}");
+        let err_fn = |err: cpal::Error| {
+            // Transient xruns, automatic output reroutes (e.g. AirPods connect), and realtime
+            // priority refusals are non-fatal — don't spam the terminal or background shell.
+            if matches!(
+                err.kind(),
+                cpal::ErrorKind::Xrun
+                    | cpal::ErrorKind::DeviceChanged
+                    | cpal::ErrorKind::RealtimeDenied
+            ) {
+                return;
+            }
+            if crate::ui::is_foreground_tty() {
+                eprintln!("\r\nAudio stream error: {err}");
+            }
         };
 
         let stream = match sample_format {

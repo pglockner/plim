@@ -19,9 +19,10 @@ const HELP_ROWS: &[(&str, &str, &str, &str)] = &[
     ("↓ / ↑", "Seek -60s/+60s", "9 / 0", "Volume - / +"),
     ("- / +", "Volume - / +", "m", "Toggle mute"),
     ("< / > , .", "Prev / Next", "Enter", "Next track"),
-    ("Ctrl+Z", "Suspend (bg)", "q / Esc", "Quit"),
+    ("v", "Cycle view mode", "Ctrl+Z", "Suspend (bg)"),
+    ("?", "Toggle help", "q / Esc", "Quit"),
 ];
-const HELP_LINE_COUNT: usize = 7;
+const HELP_LINE_COUNT: usize = 8;
 
 // Standard 16-color / SGR styling helpers (theme-native, graceful fallback when NO_COLOR or non-TTY).
 const RESET: &str = "\x1b[0m";
@@ -47,6 +48,7 @@ pub enum Command {
     ToggleMute,
     PrevTrack,
     NextTrack,
+    CycleView,
     ToggleHelp,
     Suspend,
     Escape,
@@ -193,6 +195,18 @@ pub fn write_line(text: &str) {
     let mut out = io::stdout().lock();
     let _ = write!(out, "{text}\r\n");
     let _ = out.flush();
+}
+
+/// Print a subtle horizontal divider between tracks or view transitions.
+pub fn print_divider() {
+    if io::stdout().is_terminal() && !is_foreground_tty() {
+        return;
+    }
+    if use_ansi_style() {
+        write_line(&format!("{DIM}────────────────────────────────────────{RESET}"));
+    } else {
+        write_line("----------------------------------------");
+    }
 }
 
 /// Write a clean warning line to stderr without breaking raw-mode alignment.
@@ -623,6 +637,7 @@ pub struct StatusLine {
     total_tracks: usize,
     transient: Option<(String, Instant)>,
     last_rendered: String,
+    last_len: usize,
     has_printed: bool,
     help_visible: bool,
 }
@@ -641,6 +656,7 @@ impl StatusLine {
             total_tracks,
             transient: None,
             last_rendered: String::new(),
+            last_len: 0,
             has_printed: false,
             help_visible: false,
         }
@@ -652,6 +668,11 @@ impl StatusLine {
 
     pub fn set_total_tracks(&mut self, total: usize) {
         self.total_tracks = total;
+        self.last_rendered.clear();
+    }
+
+    pub fn set_verbosity(&mut self, verbosity: OutputVerbosity) {
+        self.verbosity = verbosity;
         self.last_rendered.clear();
     }
 
@@ -701,7 +722,19 @@ impl StatusLine {
         let line = self.render_string(pos_secs, duration_secs, paused);
         if line != self.last_rendered {
             let mut out = io::stdout().lock();
-            let _ = write!(out, "\r{line}\x1b[K");
+            if stdout_supports_ansi() {
+                let _ = write!(out, "\r{line}\x1b[K");
+            } else {
+                // Pure CR + space-padding fallback for TERM=dumb / non-ANSI terminals (zero ESC bytes).
+                let cur_len = line.chars().count();
+                let pad = self.last_len.saturating_sub(cur_len);
+                if pad > 0 {
+                    let _ = write!(out, "\r{line}{:pad$}", "");
+                } else {
+                    let _ = write!(out, "\r{line}");
+                }
+                self.last_len = cur_len;
+            }
             let _ = out.flush();
             self.last_rendered = line;
             self.has_printed = true;
@@ -798,6 +831,7 @@ impl StatusLine {
             let _ = out.flush();
             self.has_printed = false;
             self.last_rendered.clear();
+            self.last_len = 0;
         }
     }
 }
@@ -840,6 +874,7 @@ pub fn map_crossterm_key(key: KeyEvent) -> Option<Command> {
         KeyCode::Char('m') | KeyCode::Char('M') => Some(Command::ToggleMute),
         KeyCode::Char('<') | KeyCode::Char(',') => Some(Command::PrevTrack),
         KeyCode::Char('>') | KeyCode::Char('.') | KeyCode::Enter => Some(Command::NextTrack),
+        KeyCode::Char('v') | KeyCode::Char('V') => Some(Command::CycleView),
         KeyCode::Char('?') => Some(Command::ToggleHelp),
         KeyCode::Esc => Some(Command::Escape),
         KeyCode::Char('q') | KeyCode::Char('Q') => Some(Command::Quit),
@@ -980,6 +1015,7 @@ mod tests {
         assert_eq!(map_crossterm_key(key(KeyCode::Char('>'))), Some(Command::NextTrack));
         assert_eq!(map_crossterm_key(key(KeyCode::Char('.'))), Some(Command::NextTrack));
         assert_eq!(map_crossterm_key(key(KeyCode::Enter)), Some(Command::NextTrack));
+        assert_eq!(map_crossterm_key(key(KeyCode::Char('v'))), Some(Command::CycleView));
         assert_eq!(map_crossterm_key(key(KeyCode::Char('?'))), Some(Command::ToggleHelp));
         assert_eq!(map_crossterm_key(key(KeyCode::Char('q'))), Some(Command::Quit));
         assert_eq!(map_crossterm_key(key(KeyCode::Esc)), Some(Command::Escape));

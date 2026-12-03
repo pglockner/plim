@@ -29,6 +29,7 @@ const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
 const ITALIC: &str = "\x1b[3m";
 const BOLD_ITALIC: &str = "\x1b[1;3m";
+const BOLD_ITALIC_CYAN: &str = "\x1b[1;3;36m";
 const CYAN: &str = "\x1b[36m";
 const MAGENTA: &str = "\x1b[35m";
 const BOLD_MAGENTA: &str = "\x1b[1;35m";
@@ -265,6 +266,28 @@ pub fn set_terminal_title(title: &str) {
     let mut out = io::stdout().lock();
     let _ = write!(out, "\x1b]0;{clean}\x07");
     let _ = out.flush();
+}
+
+/// Format the one-line app header banner (`plim v0.1.0`), italicized when ANSI styling is active.
+pub fn format_app_banner(styled: bool) -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    if styled {
+        format!("{BOLD_ITALIC_CYAN}plim{RESET} {DIM}v{ver}{RESET}")
+    } else {
+        format!("plim v{ver}")
+    }
+}
+
+/// Print the stylized app header line once at startup in normal output mode.
+pub fn print_app_banner(verbosity: OutputVerbosity) {
+    if verbosity != OutputVerbosity::Normal {
+        return;
+    }
+    if io::stdout().is_terminal() && !is_foreground_tty() {
+        return;
+    }
+    let line = format_app_banner(use_ansi_style());
+    write_line(&line);
 }
 
 /// Format the stylized header title line (`♪  Title — Artist (1/18)`), using bold-italic styling
@@ -922,6 +945,14 @@ mod tests {
         let styled = format_track_title_line(Path::new("01.mp3"), &info, 0, 1, true);
         assert!(styled.contains("\x1b[1;3mGlass Ocean\x1b[0m"));
         assert!(styled.contains("\x1b[3mMachine Girl\x1b[0m"));
+    }
+
+    #[test]
+    fn format_app_banner_plain_and_styled() {
+        let plain = format_app_banner(false);
+        assert_eq!(plain, format!("plim v{}", env!("CARGO_PKG_VERSION")));
+        let styled = format_app_banner(true);
+        assert!(styled.contains("\x1b[1;3;36mplim\x1b[0m"));
     }
 
     #[test]

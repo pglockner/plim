@@ -188,6 +188,8 @@ fn run_player(
     let mut any_played = false;
     let mut track_count = 0usize;
 
+    ui::print_app_banner(verbosity);
+
     while let Some(path) = playlist.current().map(Path::to_path_buf) {
         if track_count > 0
             && verbosity != OutputVerbosity::SuperMinimal

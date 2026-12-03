@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 560" width="780" height="560" role="img" aria-label="plim terminal playback demonstration showing normal, minimal, and single-line modes">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 580" width="780" height="580" role="img" aria-label="plim terminal playback demonstration showing normal, minimal, and single-line modes">
   <defs>
     <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#181a26"/>
@@ -14,7 +14,7 @@
       <stop offset="100%" stop-color="#fb7185"/>
     </linearGradient>
     <clipPath id="coverClip">
-      <rect x="24" y="76" width="112" height="112" rx="4"/>
+      <rect x="24" y="96" width="112" height="112" rx="4"/>
     </clipPath>
     <style>
       .mono {
@@ -36,6 +36,7 @@
       .cyan { fill: #7dcfff; }
       .bold { fill: #e2e8f0; font-weight: 700; }
       .bold-italic { fill: #f1f5f9; font-weight: 700; font-style: italic; }
+      .app-title { fill: #7dcfff; font-weight: 700; font-style: italic; }
       .italic { fill: #cbd5e1; font-style: italic; }
       .dim { fill: #78839f; }
       .text { fill: #d8dee9; }
@@ -124,7 +125,7 @@
   </defs>
 
   <!-- Outer Terminal Window -->
-  <rect x="6" y="6" width="768" height="548" rx="12" fill="url(#bgGrad)" stroke="#292e42" stroke-width="1.5"/>
+  <rect x="6" y="6" width="768" height="568" rx="12" fill="url(#bgGrad)" stroke="#292e42" stroke-width="1.5"/>
 
   <!-- Titlebar -->
   <path d="M 6 18 A 12 12 0 0 1 18 6 L 762 6 A 12 12 0 0 1 774 18 L 774 38 L 6 38 Z" fill="#1f2335"/>
@@ -159,72 +160,77 @@
       <tspan class="prompt">❯ </tspan><tspan class="cmd">plim ~/Music/late-night-tape/*.flac</tspan>
     </text>
 
+    <!-- Stylized App Title Line -->
+    <text x="24" y="84" class="mono">
+      <tspan class="app-title">plim</tspan><tspan class="dim"> v0.1.0</tspan>
+    </text>
+
     <!-- Inline Cover Art (above track info, flush-left — matching real Ghostty/Kitty/iTerm2 output) -->
     <g clip-path="url(#coverClip)">
-      <rect x="24" y="76" width="112" height="112" fill="url(#coverSky)"/>
-      <circle cx="80" cy="126" r="28" fill="url(#sunGrad)"/>
-      <rect x="46" y="131" width="68" height="3" fill="#6c2bd9" opacity="0.55"/>
-      <rect x="46" y="138" width="68" height="3.5" fill="#6c2bd9" opacity="0.7"/>
-      <rect x="46" y="146" width="68" height="4" fill="#4c1d95" opacity="0.85"/>
-      <rect x="24" y="150" width="112" height="38" fill="#1e1b4b"/>
-      <line x1="24" y1="158" x2="136" y2="158" stroke="#c084fc" stroke-width="0.9" opacity="0.6"/>
-      <line x1="24" y1="168" x2="136" y2="168" stroke="#c084fc" stroke-width="1" opacity="0.5"/>
-      <line x1="24" y1="179" x2="136" y2="179" stroke="#c084fc" stroke-width="1" opacity="0.4"/>
-      <line x1="80" y1="150" x2="36" y2="188" stroke="#38bdf8" stroke-width="0.9" opacity="0.45"/>
-      <line x1="80" y1="150" x2="80" y2="188" stroke="#38bdf8" stroke-width="0.9" opacity="0.45"/>
-      <line x1="80" y1="150" x2="124" y2="188" stroke="#38bdf8" stroke-width="0.9" opacity="0.45"/>
+      <rect x="24" y="96" width="112" height="112" fill="url(#coverSky)"/>
+      <circle cx="80" cy="146" r="28" fill="url(#sunGrad)"/>
+      <rect x="46" y="151" width="68" height="3" fill="#6c2bd9" opacity="0.55"/>
+      <rect x="46" y="158" width="68" height="3.5" fill="#6c2bd9" opacity="0.7"/>
+      <rect x="46" y="166" width="68" height="4" fill="#4c1d95" opacity="0.85"/>
+      <rect x="24" y="170" width="112" height="38" fill="#1e1b4b"/>
+      <line x1="24" y1="178" x2="136" y2="178" stroke="#c084fc" stroke-width="0.9" opacity="0.6"/>
+      <line x1="24" y1="188" x2="136" y2="188" stroke="#c084fc" stroke-width="1" opacity="0.5"/>
+      <line x1="24" y1="199" x2="136" y2="199" stroke="#c084fc" stroke-width="1" opacity="0.4"/>
+      <line x1="80" y1="170" x2="36" y2="208" stroke="#38bdf8" stroke-width="0.9" opacity="0.45"/>
+      <line x1="80" y1="170" x2="80" y2="208" stroke="#38bdf8" stroke-width="0.9" opacity="0.45"/>
+      <line x1="80" y1="170" x2="124" y2="208" stroke="#38bdf8" stroke-width="0.9" opacity="0.45"/>
     </g>
-    <rect x="24" y="76" width="112" height="112" rx="4" fill="none" stroke="#334155" stroke-width="1"/>
+    <rect x="24" y="96" width="112" height="112" rx="4" fill="none" stroke="#334155" stroke-width="1"/>
 
-    <!-- Stylized Italic Title Line -->
-    <text x="24" y="210" class="mono">
+    <!-- Stylized Italic Track Title Line -->
+    <text x="24" y="230" class="mono">
       <tspan class="cyan">♪</tspan><tspan class="text">  </tspan><tspan class="bold-italic">Midnight Drive</tspan><tspan class="dim"> — </tspan><tspan class="italic">Neon Pulse</tspan><tspan class="dim"> (1/8)</tspan>
     </text>
 
     <!-- Stream Info -->
-    <text x="24" y="229" class="mono">
+    <text x="24" y="249" class="mono">
       <tspan class="cyan">●</tspan><tspan class="bold"> Image</tspan><tspan class="dim">  'Cover (front)' (jpeg 500x500)</tspan>
     </text>
-    <text x="24" y="248" class="mono">
+    <text x="24" y="268" class="mono">
       <tspan class="cyan">●</tspan><tspan class="bold"> Audio</tspan><tspan class="dim">  (flac 2ch 48000 Hz 1042 kbps)</tspan>
     </text>
 
     <!-- Single-Column Full-Width File Tags -->
-    <text x="24" y="267" class="mono bold">File tags:</text>
-    <text x="40" y="286" class="mono"><tspan class="cyan">Artist: </tspan><tspan class="text">Neon Pulse</tspan></text>
-    <text x="40" y="305" class="mono"><tspan class="cyan">Album: </tspan><tspan class="text">Late Night Tape (Deluxe Edition)</tspan></text>
-    <text x="40" y="324" class="mono"><tspan class="cyan">Title: </tspan><tspan class="text">Midnight Drive</tspan></text>
-    <text x="40" y="343" class="mono"><tspan class="cyan">Track: </tspan><tspan class="text">1</tspan></text>
-    <text x="40" y="362" class="mono"><tspan class="cyan">Date: </tspan><tspan class="text">2026</tspan></text>
-    <text x="40" y="381" class="mono"><tspan class="cyan">Genre: </tspan><tspan class="text">Electronic</tspan></text>
+    <text x="24" y="287" class="mono bold">File tags:</text>
+    <text x="40" y="306" class="mono"><tspan class="cyan">Artist: </tspan><tspan class="text">Neon Pulse</tspan></text>
+    <text x="40" y="325" class="mono"><tspan class="cyan">Album: </tspan><tspan class="text">Late Night Tape (Deluxe Edition)</tspan></text>
+    <text x="40" y="344" class="mono"><tspan class="cyan">Title: </tspan><tspan class="text">Midnight Drive</tspan></text>
+    <text x="40" y="363" class="mono"><tspan class="cyan">Track: </tspan><tspan class="text">1</tspan></text>
+    <text x="40" y="382" class="mono"><tspan class="cyan">Date: </tspan><tspan class="text">2026</tspan></text>
+    <text x="40" y="401" class="mono"><tspan class="cyan">Genre: </tspan><tspan class="text">Electronic</tspan></text>
 
     <!-- AO Line below File Tags -->
-    <text x="24" y="400" class="mono">
+    <text x="24" y="420" class="mono">
       <tspan class="magenta">AO:</tspan><tspan class="dim"> [coreaudio] 48000Hz stereo 2ch</tspan>
     </text>
 
     <!-- In-Place Status Line -->
-    <text x="24" y="421" class="mono n-f1">
+    <text x="24" y="441" class="mono n-f1">
       <tspan class="bold">A:</tspan><tspan class="text"> 00:00:11 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(4%)</tspan>
     </text>
-    <text x="24" y="421" class="mono n-f2">
+    <text x="24" y="441" class="mono n-f2">
       <tspan class="bold">A:</tspan><tspan class="text"> 00:00:14 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(5%)</tspan><tspan class="yellow">  Volume: 85%</tspan>
     </text>
-    <text x="24" y="421" class="mono n-f3">
+    <text x="24" y="441" class="mono n-f3">
       <tspan class="paused">(Paused) </tspan><tspan class="bold">A:</tspan><tspan class="text"> 00:00:33 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(12%)</tspan>
     </text>
-    <text x="24" y="421" class="mono n-f4">
+    <text x="24" y="441" class="mono n-f4">
       <tspan class="bold">A:</tspan><tspan class="text"> 00:00:34 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(12%)</tspan>
     </text>
 
     <!-- Dismissable ? Inline Help Overlay -->
     <g class="n-help">
-      <text x="24" y="442" class="mono dim">─────────────────────────────────────────────────────────</text>
-      <text x="24" y="460" class="mono"><tspan class="cyan">  Space / p</tspan><tspan class="text">   Pause / resume     </tspan><tspan class="cyan">← / →</tspan><tspan class="text">     Seek -5s/+5s</tspan></text>
-      <text x="24" y="478" class="mono"><tspan class="cyan">  ↓ / ↑</tspan><tspan class="text">       Seek -60s/+60s     </tspan><tspan class="cyan">9 / 0</tspan><tspan class="text">     Volume - / +</tspan></text>
-      <text x="24" y="496" class="mono"><tspan class="cyan">  - / +</tspan><tspan class="text">       Volume - / +       </tspan><tspan class="cyan">m</tspan><tspan class="text">         Toggle mute</tspan></text>
-      <text x="24" y="514" class="mono"><tspan class="cyan">  &lt; / &gt;</tspan><tspan class="text">       Prev / Next        </tspan><tspan class="cyan">Ctrl+Z</tspan><tspan class="text">    Suspend (bg)</tspan></text>
-      <text x="24" y="532" class="mono dim">──────────────── Press ? or Esc to dismiss ──────────────</text>
+      <text x="24" y="462" class="mono dim">─────────────────────────────────────────────────────────</text>
+      <text x="24" y="480" class="mono"><tspan class="cyan">  Space / p</tspan><tspan class="text">   Pause / resume     </tspan><tspan class="cyan">← / →</tspan><tspan class="text">     Seek -5s/+5s</tspan></text>
+      <text x="24" y="498" class="mono"><tspan class="cyan">  ↓ / ↑</tspan><tspan class="text">       Seek -60s/+60s     </tspan><tspan class="cyan">9 / 0</tspan><tspan class="text">     Volume - / +</tspan></text>
+      <text x="24" y="516" class="mono"><tspan class="cyan">  - / +</tspan><tspan class="text">       Volume - / +       </tspan><tspan class="cyan">m</tspan><tspan class="text">         Toggle mute</tspan></text>
+      <text x="24" y="534" class="mono"><tspan class="cyan">  &lt; / &gt;</tspan><tspan class="text">       Prev / Next        </tspan><tspan class="cyan">Ctrl+Z</tspan><tspan class="text">    Suspend (bg)</tspan></text>
+      <text x="24" y="552" class="mono dim">──────────────── Press ? or Esc to dismiss ──────────────</text>
     </g>
   </g>
 

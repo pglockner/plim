@@ -19,6 +19,8 @@ Play local audio like `mpv` — with no FFmpeg, no TUI, and no background daemon
 
 ## Why `plim`?
 
+- **Purpose-built to just play files:** There are plenty of command-line music players, but very few built strictly to play a file or list of files—no music library database, no TUI/GUI chrome, no visualizers, and no background daemon by design.
+- **Consistent interface across platforms:** The same single binary, CLI flags, inline output, and keybindings across macOS, Linux, and Windows (unlike OS-specific tools like `afplay` or `aplay`).
 - **Clean inline output, never a TUI:** Never enters the alternate screen buffer or hijacks scrollback. Choose between full `mpv`-style output, `--minimal` (`-q`), or single-line `--super-minimal` (`-Q`).
 - **Single self-contained binary:** 100% pure-Rust decoding (`symphonia` + `symphonia-opus`) with **zero FFmpeg, GStreamer, VLC, or external C codec libraries**.
 - **Native album art:** Inline terminal graphics for Kitty, Ghostty, iTerm2, WezTerm, Konsole, and Sixel terminals—or a lightweight draggable borderless window via `--cover=window` (CPU-rendered, zero GPU stack).

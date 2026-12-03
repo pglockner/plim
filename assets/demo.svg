@@ -162,7 +162,7 @@
 
     <!-- Stylized App Title Line -->
     <text x="24" y="84" class="mono">
-      <tspan class="app-title">plim</tspan><tspan class="dim"> v0.1.0</tspan>
+      <tspan class="app-title">plim</tspan><tspan class="dim"> v0.1.1</tspan>
     </text>
 
     <!-- Inline Cover Art (above track info, flush-left — matching real Ghostty/Kitty/iTerm2 output) -->

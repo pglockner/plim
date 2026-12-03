@@ -207,10 +207,11 @@
   <circle cx="44" cy="22" r="5.5" fill="#ffbd2e"/>
   <circle cx="62" cy="22" r="5.5" fill="#27c93f"/>
 
-  <!-- Dynamic Terminal Titlebar: ▶ Artist - Title [1/8] (XX%) -->
+  <!-- Dynamic Terminal Titlebar: ▶/⏸ Artist - Title [1/8] (XX%) -->
   <text x="390" y="26" text-anchor="middle" class="title t-4">▶ Neon Pulse - Midnight Drive [1/8] (4%)</text>
   <text x="390" y="26" text-anchor="middle" class="title t-5">▶ Neon Pulse - Midnight Drive [1/8] (5%)</text>
-  <text x="390" y="26" text-anchor="middle" class="title t-12">▶ Neon Pulse - Midnight Drive [1/8] (12%)</text>
+  <text x="390" y="26" text-anchor="middle" class="title n-f3">⏸ Neon Pulse - Midnight Drive [1/8] (12%)</text>
+  <text x="390" y="26" text-anchor="middle" class="title n-f4">▶ Neon Pulse - Midnight Drive [1/8] (12%)</text>
   <text x="390" y="26" text-anchor="middle" class="title t-m1">▶ Neon Pulse - Midnight Drive [1/8] (98%)</text>
   <text x="390" y="26" text-anchor="middle" class="title t-m2">▶ Neon Pulse - Skyline Echoes [2/8] (4%)</text>
   <text x="390" y="26" text-anchor="middle" class="title t-q3">▶ Neon Pulse - Velvet Highway [3/8] (5%)</text>

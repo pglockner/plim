@@ -77,16 +77,25 @@ fn is_modern_konsole() -> bool {
 }
 
 /// Render inline cover art to stdout if the terminal supports a graphics protocol.
-/// Cleanly does nothing on unsupported terminals or when running in the background.
-pub fn render_inline(cover: &CoverArt) {
+/// Returns `true` if the image was rendered, or `false` on unsupported terminals / background runs.
+pub fn render_inline(cover: &CoverArt) -> bool {
     if !crate::ui::is_foreground_tty() {
-        return;
+        return false;
     }
     match detect_protocol() {
-        TerminalGraphics::Kitty => render_kitty(cover),
-        TerminalGraphics::ITerm2 => render_iterm2(cover),
-        TerminalGraphics::Sixel => render_sixel(cover),
-        TerminalGraphics::None => {}
+        TerminalGraphics::Kitty => {
+            render_kitty(cover);
+            true
+        }
+        TerminalGraphics::ITerm2 => {
+            render_iterm2(cover);
+            true
+        }
+        TerminalGraphics::Sixel => {
+            render_sixel(cover);
+            true
+        }
+        TerminalGraphics::None => false,
     }
 }
 

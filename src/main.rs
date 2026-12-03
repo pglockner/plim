@@ -406,19 +406,21 @@ fn play_track(
         track_info.duration_secs,
     );
 
-    match opts.cover_mode {
-        CoverMode::Terminal if !opts.stdio_ipc && *verbosity == OutputVerbosity::Normal => {
-            if let Some(art) = &cover_art {
-                cover::terminal::render_inline(art);
-            }
-        }
+    let mut cover_displayed = match opts.cover_mode {
+        CoverMode::Terminal if !opts.stdio_ipc && *verbosity == OutputVerbosity::Normal => cover_art
+            .as_ref()
+            .map(cover::terminal::render_inline)
+            .unwrap_or(false),
         CoverMode::Window => {
             if let Some(handle) = window_handle {
                 handle.set_cover(initial_title.clone(), cover_art.clone());
+                cover_art.is_some()
+            } else {
+                false
             }
         }
-        _ => {}
-    }
+        _ => false,
+    };
 
     if !opts.stdio_ipc && (!io::stdout().is_terminal() || ui::is_foreground_tty()) {
         ui::print_track_header(
@@ -427,6 +429,7 @@ fn play_track(
             playlist.len(),
             &track_info,
             cover_art.as_ref(),
+            cover_displayed,
             &ao_info,
             *verbosity,
         );
@@ -585,9 +588,10 @@ fn play_track(
                                 );
                                 cover_loaded = true;
                             }
-                            if let Some(art) = &cover_art {
-                                cover::terminal::render_inline(art);
-                            }
+                            cover_displayed = cover_art
+                                .as_ref()
+                                .map(cover::terminal::render_inline)
+                                .unwrap_or(false);
                         }
 
                         if next_mode != OutputVerbosity::SuperMinimal
@@ -599,6 +603,7 @@ fn play_track(
                                 playlist.len(),
                                 &track_info,
                                 cover_art.as_ref(),
+                                cover_displayed,
                                 &ao_info,
                                 next_mode,
                             );

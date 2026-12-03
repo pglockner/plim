@@ -354,12 +354,14 @@ pub fn format_track_title_line(
 }
 
 /// Print track header according to the selected output verbosity mode.
+#[allow(clippy::too_many_arguments)]
 pub fn print_track_header(
     path: &Path,
     track_idx: usize,
     total_tracks: usize,
     track: &TrackInfo,
     cover: Option<&CoverArt>,
+    cover_displayed: bool,
     ao: &OutputInfo,
     verbosity: OutputVerbosity,
 ) {
@@ -379,16 +381,21 @@ pub fn print_track_header(
     }
 
     if let Some(c) = cover {
+        let suffix = if cover_displayed {
+            ""
+        } else {
+            " (not displayed)"
+        };
         if styled {
             let _ = write!(
                 out,
-                "{CYAN}●{RESET} {BOLD}Image{RESET}  {DIM}'{}' ({} {}x{}){RESET}\r\n",
+                "{CYAN}●{RESET} {BOLD}Image{RESET}  {DIM}'{}' ({} {}x{}){suffix}{RESET}\r\n",
                 c.label, c.format_name, c.width, c.height
             );
         } else {
             let _ = write!(
                 out,
-                "● Image  '{}' ({} {}x{})\r\n",
+                "● Image  '{}' ({} {}x{}){suffix}\r\n",
                 c.label, c.format_name, c.width, c.height
             );
         }

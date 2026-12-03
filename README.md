@@ -25,6 +25,7 @@ Play local audio like `mpv` — with no FFmpeg, no TUI, and no background daemon
 - **Single self-contained binary:** 100% pure-Rust decoding (`symphonia` + `symphonia-opus`) with **zero FFmpeg, GStreamer, VLC, or external C codec libraries**.
 - **Native album art:** Inline terminal graphics for Kitty, Ghostty, iTerm2, WezTerm, Konsole, and Sixel terminals—or a lightweight draggable borderless window via `--cover=window` (CPU-rendered, zero GPU stack).
 - **Real terminal ergonomics:** `mpv`-style keybindings, dismissable `?` inline help without interrupting playback, dynamic `Title / Artist / %` titlebar, and native Unix background playback (`&` and `Ctrl+Z` → `bg`/`fg`).
+- **Scriptable & agent-friendly control API:** Built-in local JSON IPC (`plim ctl`) and `--stdio-ipc` let shell scripts, status bars, wrappers, and AI agent sessions inspect playback, control volume/seeking, and mutate queues—strictly local-only, remote-host aware, and still with no background daemon.
 
 ## Installation
 

@@ -24,7 +24,7 @@ Play local audio like `mpv` — with no FFmpeg, no TUI, and no background daemon
 - **Clean inline output, never a TUI:** Never enters the alternate screen buffer or hijacks scrollback. Choose between full `mpv`-style output, `--minimal` (`-q`), or single-line `--super-minimal` (`-Q`).
 - **Single self-contained binary:** 100% pure-Rust decoding (`symphonia` + `symphonia-opus`) with **zero FFmpeg, GStreamer, VLC, or external C codec libraries**.
 - **Native album art:** Inline terminal graphics for Kitty, Ghostty, iTerm2, WezTerm, Konsole, and Sixel terminals—or a lightweight draggable borderless window via `--cover=window` (CPU-rendered, zero GPU stack).
-- **Real terminal ergonomics:** `mpv`-style keybindings, dismissable `?` inline help without interrupting playback, dynamic `Title / Artist / %` titlebar, and native Unix background playback (`&` and `Ctrl+Z` → `bg`/`fg`).
+- **Real terminal ergonomics:** `mpv`-style keybindings, dismissable `?` inline help without interrupting playback, dynamic `▶ Artist - Title (XX%)` titlebar, and native Unix background playback (`&` and `Ctrl+Z` → `bg`/`fg`).
 - **Scriptable & agent-friendly control API:** Built-in local JSON IPC (`plim ctl`) and `--stdio-ipc` let shell scripts, status bars, wrappers, and AI agent sessions inspect playback, control volume/seeking, and mutate queues—strictly local-only, remote-host aware, and still with no background daemon.
 
 ## Installation
@@ -74,8 +74,8 @@ Directories are scanned recursively and played in natural order (`2 - Track.flac
 
 ### Output Modes
 
-- **Default:** Inline cover art (when supported), a stylized italic title line (`♪  Title — Artist`), `mpv`-style codec/image/AO lines, full-width single-column `File tags:`, and a live `A: HH:MM:SS / HH:MM:SS (X%)` progress line. Uses subtle theme-native ANSI styling (automatically disabled when `NO_COLOR` is set or stdout is not a TTY).
-- **Minimal (`-q`, `--minimal`, `--quiet`):** Stylized title line (`♪  Title — Artist`) plus the live progress line (suppresses tags, codec/AO info, and inline terminal cover art).
+- **Default:** Inline cover art (when supported), a stylized italic title line (`♪  Artist - Title`), `mpv`-style codec/image/AO lines, full-width single-column `File tags:`, and a live `A: HH:MM:SS / HH:MM:SS (X%)` progress line. Uses subtle theme-native ANSI styling (automatically disabled when `NO_COLOR` is set or stdout is not a TTY).
+- **Minimal (`-q`, `--minimal`, `--quiet`):** Stylized title line (`♪  Artist - Title`), optional dim `Album (Date)` line when present, and the live progress line (suppresses codec/AO specs, full tag list, and inline terminal cover art).
 - **Super-minimal (`-Q`, `--super-minimal`, `--single-line`):** One compact line per track updated in place (`▶ Artist - Title [1/8]  00:00:11 / 00:04:32 (4%)`).
 
 ### CLI Flags
@@ -112,7 +112,7 @@ Works identically whether your terminal or the `--cover=window` cover window has
 | `Ctrl+Z` | Suspend cleanly (`bg` continues playing in background; `fg` re-attaches controls) |
 | `q` / `Esc` / `Ctrl+C` | Quit cleanly (`Esc` dismisses `?` help first if open) |
 
-The terminal titlebar (and `--cover=window` titlebar) displays `Title / Artist / XX%` for the active track and restores your previous terminal title on exit or suspend.
+The terminal titlebar (and `--cover=window` titlebar) displays `▶ Artist - Title [1/8] (XX%)` (or `⏸` when paused) for the active track and restores your previous terminal title on exit or suspend.
 
 ## Supported Formats
 

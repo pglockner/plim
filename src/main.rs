@@ -402,8 +402,11 @@ fn play_track(
     let initial_title = ui::format_titlebar(
         path,
         &track_info,
+        playlist.index(),
+        playlist.len(),
         state.position_secs(),
         track_info.duration_secs,
+        state.is_paused(),
     );
 
     let mut cover_displayed = match opts.cover_mode {
@@ -496,11 +499,20 @@ fn play_track(
             };
 
             let pos = state.position_secs();
+            let paused = state.is_paused();
             if !opts.stdio_ipc {
-                status.update(pos, track_info.duration_secs, state.is_paused());
+                status.update(pos, track_info.duration_secs, paused);
             }
 
-            let title = ui::format_titlebar(path, &track_info, pos, track_info.duration_secs);
+            let title = ui::format_titlebar(
+                path,
+                &track_info,
+                playlist.index(),
+                playlist.len(),
+                pos,
+                track_info.duration_secs,
+                paused,
+            );
             if title != last_title {
                 if !opts.stdio_ipc && is_fg {
                     ui::set_terminal_title(&title);
@@ -536,7 +548,15 @@ fn play_track(
                     if !opts.stdio_ipc {
                         status.update(dur, Some(dur), false);
                     }
-                    let final_title = ui::format_titlebar(path, &track_info, dur, Some(dur));
+                    let final_title = ui::format_titlebar(
+                        path,
+                        &track_info,
+                        playlist.index(),
+                        playlist.len(),
+                        dur,
+                        Some(dur),
+                        false,
+                    );
                     if final_title != last_title {
                         if !opts.stdio_ipc && is_fg {
                             ui::set_terminal_title(&final_title);

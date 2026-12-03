@@ -231,41 +231,33 @@ pub fn track_short_label(path: &Path, track: &TrackInfo) -> String {
     }
 }
 
-/// Format the window/terminal titlebar strictly as `title / artist / percent`.
+/// Format the window/terminal titlebar to match super-minimal without the ticking timer:
+/// `▶ Artist - Title [1/18] (42%)` (or `⏸ ...` when paused).
 pub fn format_titlebar(
     path: &Path,
     track: &TrackInfo,
+    track_idx: usize,
+    total_tracks: usize,
     pos_secs: f64,
     duration_secs: Option<f64>,
+    paused: bool,
 ) -> String {
-    let title = track
-        .tags
-        .title
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .or_else(|| path.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("track")
-        });
-
-    let artist = track
-        .tags
-        .artist
-        .as_deref()
-        .filter(|s| !s.trim().is_empty());
+    let icon = if paused { "⏸" } else { "▶" };
+    let label = track_short_label(path, track);
+    let queue_tag = if total_tracks > 1 {
+        format!(" [{}/{}]", track_idx + 1, total_tracks)
+    } else {
+        String::new()
+    };
 
     let pct = duration_secs.filter(|&d| d > 0.0).map(|dur| {
         let pos = pos_secs.clamp(0.0, dur);
         ((pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32
     });
 
-    match (artist, pct) {
-        (Some(a), Some(p)) => format!("{title} / {a} / {p}%"),
-        (Some(a), None) => format!("{title} / {a}"),
-        (None, Some(p)) => format!("{title} / {p}%"),
-        (None, None) => title.to_string(),
+    match pct {
+        Some(p) => format!("{icon} {label}{queue_tag} ({p}%)"),
+        None => format!("{icon} {label}{queue_tag}"),
     }
 }
 
@@ -305,7 +297,7 @@ pub fn print_app_banner(verbosity: OutputVerbosity) {
     write_line(&line);
 }
 
-/// Format the stylized header title line (`♪  Title — Artist (1/18)`), using bold-italic styling
+/// Format the stylized header title line (`♪  Artist - Title (1/18)`), using italic styling
 /// when ANSI is active and falling back cleanly to plain text otherwise.
 pub fn format_track_title_line(
     path: &Path,
@@ -341,15 +333,40 @@ pub fn format_track_title_line(
     if styled {
         match artist {
             Some(a) => format!(
-                "{CYAN}♪{RESET}  {BOLD_ITALIC}{title}{RESET} {DIM}—{RESET} {ITALIC}{a}{RESET}{DIM}{queue_suffix}{RESET}"
+                "{CYAN}♪{RESET}  {ITALIC}{a}{RESET} {DIM}-{RESET} {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}"
             ),
             None => format!("{CYAN}♪{RESET}  {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}"),
         }
     } else {
         match artist {
-            Some(a) => format!("♪  {title} — {a}{queue_suffix}"),
+            Some(a) => format!("♪  {a} - {title}{queue_suffix}"),
             None => format!("♪  {title}{queue_suffix}"),
         }
+    }
+}
+
+/// Format the optional dim `Album (Date)` subline shown in minimal (`-q`) mode.
+pub fn format_minimal_album_line(track: &TrackInfo, styled: bool) -> Option<String> {
+    let album = track.tags.album.as_deref()?.trim();
+    if album.is_empty() {
+        return None;
+    }
+    let date = track
+        .tags
+        .date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let text = match date {
+        Some(d) => format!("   {album} ({d})"),
+        None => format!("   {album}"),
+    };
+
+    if styled {
+        Some(format!("{DIM}{text}{RESET}"))
+    } else {
+        Some(text)
     }
 }
 
@@ -376,6 +393,9 @@ pub fn print_track_header(
     let _ = write!(out, "{title_line}\r\n");
 
     if verbosity == OutputVerbosity::Minimal {
+        if let Some(album_line) = format_minimal_album_line(track, styled) {
+            let _ = write!(out, "{album_line}\r\n");
+        }
         let _ = out.flush();
         return;
     }
@@ -958,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn format_titlebar_shows_title_artist_percent() {
+    fn format_titlebar_matches_super_minimal_without_timer() {
         let info = TrackInfo {
             codec_name: "flac".into(),
             sample_rate: 44100,
@@ -973,8 +993,28 @@ mod tests {
             embedded_cover: None,
         };
         assert_eq!(
-            format_titlebar(Path::new("/music/01.flac"), &info, 50.0, Some(200.0)),
-            "So What / Miles Davis / 25%"
+            format_titlebar(
+                Path::new("/music/01.flac"),
+                &info,
+                0,
+                5,
+                50.0,
+                Some(200.0),
+                false
+            ),
+            "▶ Miles Davis - So What [1/5] (25%)"
+        );
+        assert_eq!(
+            format_titlebar(
+                Path::new("/music/01.flac"),
+                &info,
+                0,
+                1,
+                50.0,
+                Some(200.0),
+                true
+            ),
+            "⏸ Miles Davis - So What (25%)"
         );
 
         // Fallback when tags are absent
@@ -983,8 +1023,16 @@ mod tests {
             ..info
         };
         assert_eq!(
-            format_titlebar(Path::new("/music/demo_track.flac"), &untagged, 100.0, Some(200.0)),
-            "demo_track / 50%"
+            format_titlebar(
+                Path::new("/music/demo_track.flac"),
+                &untagged,
+                0,
+                1,
+                100.0,
+                Some(200.0),
+                false
+            ),
+            "▶ demo_track (50%)"
         );
     }
 
@@ -1005,11 +1053,39 @@ mod tests {
         };
         assert_eq!(
             format_track_title_line(Path::new("01.mp3"), &info, 0, 18, false),
-            "♪  Glass Ocean — Machine Girl (1/18)"
+            "♪  Machine Girl - Glass Ocean (1/18)"
         );
         let styled = format_track_title_line(Path::new("01.mp3"), &info, 0, 1, true);
-        assert!(styled.contains("\x1b[1;3mGlass Ocean\x1b[0m"));
         assert!(styled.contains("\x1b[3mMachine Girl\x1b[0m"));
+        assert!(styled.contains("\x1b[1;3mGlass Ocean\x1b[0m"));
+    }
+
+    #[test]
+    fn format_minimal_album_line_variants() {
+        let mut info = TrackInfo {
+            codec_name: "mp3".into(),
+            sample_rate: 48000,
+            channels: 2,
+            duration_secs: None,
+            bitrate_kbps: None,
+            tags: TrackTags {
+                album: Some("Neon White OST 1 - The Wicked Heart".into()),
+                date: Some("2022".into()),
+                ..Default::default()
+            },
+            embedded_cover: None,
+        };
+        assert_eq!(
+            format_minimal_album_line(&info, false).as_deref(),
+            Some("   Neon White OST 1 - The Wicked Heart (2022)")
+        );
+        info.tags.date = None;
+        assert_eq!(
+            format_minimal_album_line(&info, false).as_deref(),
+            Some("   Neon White OST 1 - The Wicked Heart")
+        );
+        info.tags.album = None;
+        assert_eq!(format_minimal_album_line(&info, false), None);
     }
 
     #[test]

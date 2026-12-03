@@ -207,13 +207,13 @@
   <circle cx="44" cy="22" r="5.5" fill="#ffbd2e"/>
   <circle cx="62" cy="22" r="5.5" fill="#27c93f"/>
 
-  <!-- Dynamic Terminal Titlebar: Title / Artist / % -->
-  <text x="390" y="26" text-anchor="middle" class="title t-4">Midnight Drive / Neon Pulse / 4%</text>
-  <text x="390" y="26" text-anchor="middle" class="title t-5">Midnight Drive / Neon Pulse / 5%</text>
-  <text x="390" y="26" text-anchor="middle" class="title t-12">Midnight Drive / Neon Pulse / 12%</text>
-  <text x="390" y="26" text-anchor="middle" class="title t-m1">Midnight Drive / Neon Pulse / 98%</text>
-  <text x="390" y="26" text-anchor="middle" class="title t-m2">Skyline Echoes / Neon Pulse / 4%</text>
-  <text x="390" y="26" text-anchor="middle" class="title t-q3">Velvet Highway / Neon Pulse / 5%</text>
+  <!-- Dynamic Terminal Titlebar: ▶ Artist - Title [1/8] (XX%) -->
+  <text x="390" y="26" text-anchor="middle" class="title t-4">▶ Neon Pulse - Midnight Drive [1/8] (4%)</text>
+  <text x="390" y="26" text-anchor="middle" class="title t-5">▶ Neon Pulse - Midnight Drive [1/8] (5%)</text>
+  <text x="390" y="26" text-anchor="middle" class="title t-12">▶ Neon Pulse - Midnight Drive [1/8] (12%)</text>
+  <text x="390" y="26" text-anchor="middle" class="title t-m1">▶ Neon Pulse - Midnight Drive [1/8] (98%)</text>
+  <text x="390" y="26" text-anchor="middle" class="title t-m2">▶ Neon Pulse - Skyline Echoes [2/8] (4%)</text>
+  <text x="390" y="26" text-anchor="middle" class="title t-q3">▶ Neon Pulse - Velvet Highway [3/8] (5%)</text>
 
   <!-- Subtle Mode Indicator Pill -->
   <g class="scene-normal">
@@ -237,7 +237,7 @@
 
     <!-- Stylized App Title Line -->
     <text x="24" y="84" class="mono">
-      <tspan class="app-title">plim</tspan><tspan class="dim"> v0.2.1</tspan>
+      <tspan class="app-title">plim</tspan><tspan class="dim"> v0.2.2</tspan>
     </text>
 
     <!-- Inline Cover Art (above track info, flush-left) -->
@@ -259,7 +259,7 @@
 
     <!-- Stylized Italic Track Title Line -->
     <text x="24" y="230" class="mono">
-      <tspan class="cyan">♪</tspan><tspan class="text">  </tspan><tspan class="bold-italic">Midnight Drive</tspan><tspan class="dim"> — </tspan><tspan class="italic">Neon Pulse</tspan><tspan class="dim"> (1/8)</tspan>
+      <tspan class="cyan">♪</tspan><tspan class="text">  </tspan><tspan class="italic">Neon Pulse</tspan><tspan class="dim"> - </tspan><tspan class="bold-italic">Midnight Drive</tspan><tspan class="dim"> (1/8)</tspan>
     </text>
 
     <!-- Stream Info -->
@@ -316,21 +316,23 @@
       <tspan class="prompt">❯ </tspan><tspan class="cmd">plim -q ~/Music/late-night-tape/*.flac</tspan>
     </text>
     <text x="24" y="90" class="mono">
-      <tspan class="cyan">♪</tspan><tspan class="text">  </tspan><tspan class="bold-italic">Midnight Drive</tspan><tspan class="dim"> — </tspan><tspan class="italic">Neon Pulse</tspan><tspan class="dim"> (1/8)</tspan>
+      <tspan class="cyan">♪</tspan><tspan class="text">  </tspan><tspan class="italic">Neon Pulse</tspan><tspan class="dim"> - </tspan><tspan class="bold-italic">Midnight Drive</tspan><tspan class="dim"> (1/8)</tspan>
     </text>
-    <text x="24" y="110" class="mono m-t1-live">
+    <text x="24" y="109" class="mono dim">   Late Night Tape (Deluxe Edition) (2026)</text>
+    <text x="24" y="129" class="mono m-t1-live">
       <tspan class="bold">A:</tspan><tspan class="text"> 00:04:27 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(98%)</tspan>
     </text>
-    <text x="24" y="110" class="mono m-t1-done">
+    <text x="24" y="129" class="mono m-t1-done">
       <tspan class="bold">A:</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(100%)</tspan>
     </text>
 
     <g class="m-t2">
-      <text x="24" y="132" class="mono dim">────────────────────────────────────────</text>
-      <text x="24" y="154" class="mono">
-        <tspan class="cyan">♪</tspan><tspan class="text">  </tspan><tspan class="bold-italic">Skyline Echoes</tspan><tspan class="dim"> — </tspan><tspan class="italic">Neon Pulse</tspan><tspan class="dim"> (2/8)</tspan>
+      <text x="24" y="151" class="mono dim">────────────────────────────────────────</text>
+      <text x="24" y="173" class="mono">
+        <tspan class="cyan">♪</tspan><tspan class="text">  </tspan><tspan class="italic">Neon Pulse</tspan><tspan class="dim"> - </tspan><tspan class="bold-italic">Skyline Echoes</tspan><tspan class="dim"> (2/8)</tspan>
       </text>
-      <text x="24" y="174" class="mono">
+      <text x="24" y="192" class="mono dim">   Late Night Tape (Deluxe Edition) (2026)</text>
+      <text x="24" y="212" class="mono">
         <tspan class="bold">A:</tspan><tspan class="text"> 00:00:08 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:03:48 </tspan><tspan class="dim">(4%)</tspan>
       </text>
     </g>

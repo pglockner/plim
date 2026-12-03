@@ -1,0 +1,38 @@
+[package]
+name = "plim"
+version = "0.1.0"
+edition = "2024"
+description = "A minimal, single-purpose command-line audio player"
+license = "MIT"
+repository = "https://github.com/pglockner/plim"
+readme = "README.md"
+keywords = ["audio", "player", "cli", "music", "mpv"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[features]
+default = ["cover-window"]
+cover-window = ["dep:winit", "dep:softbuffer"]
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+cpal = "0.18"
+crossterm = "0.29"
+glob = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+rtrb = "0.3"
+rubato = "5"
+symphonia = { version = "0.6", features = ["all"] }
+symphonia-opus = "0.1"
+
+# Optional lightweight CPU-framebuffer cover art window (no GPU/shader stack)
+softbuffer = { version = "0.4", optional = true }
+winit = { version = "0.30", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,269 @@
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+
+use image::imageops::FilterType;
+use softbuffer::{Context, Surface};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Window, WindowId};
+
+use crate::cover::CoverArt;
+use crate::ui::{Command, VOLUME_STEP};
+
+const DEFAULT_WINDOW_PX: u32 = 360;
+
+#[derive(Debug)]
+pub enum CoverWindowEvent {
+    SetCover {
+        title: String,
+        cover: Option<CoverArt>,
+    },
+    SetTitle(String),
+    Close,
+}
+
+#[derive(Clone)]
+pub struct CoverWindowHandle {
+    proxy: EventLoopProxy<CoverWindowEvent>,
+}
+
+impl CoverWindowHandle {
+    pub fn set_cover(&self, title: String, cover: Option<CoverArt>) {
+        let _ = self
+            .proxy
+            .send_event(CoverWindowEvent::SetCover { title, cover });
+    }
+
+    pub fn set_title(&self, title: String) {
+        let _ = self.proxy.send_event(CoverWindowEvent::SetTitle(title));
+    }
+
+    pub fn close(&self) {
+        let _ = self.proxy.send_event(CoverWindowEvent::Close);
+    }
+}
+
+/// Create the winit event loop on the main thread and return both the event loop and a thread-safe handle.
+pub fn create_event_loop() -> Result<(EventLoop<CoverWindowEvent>, CoverWindowHandle), String> {
+    let event_loop = EventLoop::<CoverWindowEvent>::with_user_event()
+        .build()
+        .map_err(|e| format!("failed to initialize cover window event loop: {e}"))?;
+    let handle = CoverWindowHandle {
+        proxy: event_loop.create_proxy(),
+    };
+    Ok((event_loop, handle))
+}
+
+/// Run the borderless square cover-art window event loop on the main thread.
+pub fn run_event_loop(
+    event_loop: EventLoop<CoverWindowEvent>,
+    cmd_tx: Sender<Command>,
+) -> Result<(), String> {
+    let mut app = CoverWindowApp {
+        cmd_tx,
+        window: None,
+        context: None,
+        surface: None,
+        current_cover: None,
+        current_title: "plim".to_string(),
+        modifiers: ModifiersState::empty(),
+    };
+
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| format!("cover window event loop error: {e}"))
+}
+
+struct CoverWindowApp {
+    cmd_tx: Sender<Command>,
+    window: Option<Arc<Window>>,
+    context: Option<Context<Arc<Window>>>,
+    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    current_cover: Option<CoverArt>,
+    current_title: String,
+    modifiers: ModifiersState,
+}
+
+impl CoverWindowApp {
+    fn ensure_window(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title(&self.current_title)
+            .with_inner_size(LogicalSize::new(DEFAULT_WINDOW_PX, DEFAULT_WINDOW_PX))
+            .with_decorations(false)
+            .with_resizable(false);
+
+        match event_loop.create_window(attrs) {
+            Ok(win) => {
+                let win = Arc::new(win);
+                if let Ok(ctx) = Context::new(Arc::clone(&win))
+                    && let Ok(surf) = Surface::new(&ctx, Arc::clone(&win))
+                {
+                    self.context = Some(ctx);
+                    self.surface = Some(surf);
+                    self.window = Some(win);
+                }
+            }
+            Err(_) => {
+                // Display unavailable; keep audio playing cleanly.
+            }
+        }
+    }
+
+    fn redraw(&mut self) {
+        let (Some(window), Some(surface)) = (self.window.as_ref(), self.surface.as_mut()) else {
+            return;
+        };
+
+        let size = window.inner_size();
+        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+            return;
+        };
+
+        if surface.resize(w, h).is_err() {
+            return;
+        }
+
+        let Ok(mut buffer) = surface.buffer_mut() else {
+            return;
+        };
+
+        let width = w.get();
+        let height = h.get();
+
+        if let Some(cover) = &self.current_cover {
+            let resized = cover
+                .image
+                .resize_to_fill(width, height, FilterType::Triangle)
+                .to_rgb8();
+            for (dst, px) in buffer.iter_mut().zip(resized.pixels()) {
+                let [r, g, b] = px.0;
+                *dst = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            }
+        } else {
+            // Subtle dark placeholder when a track in the queue has no cover art.
+            buffer.fill(0x0018_181B);
+        }
+
+        let _ = buffer.present();
+    }
+}
+
+impl ApplicationHandler<CoverWindowEvent> for CoverWindowApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.current_cover.is_some() {
+            self.ensure_window(event_loop);
+            self.redraw();
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: CoverWindowEvent) {
+        match event {
+            CoverWindowEvent::SetCover { title, cover } => {
+                self.current_title = title;
+                self.current_cover = cover;
+                if self.current_cover.is_some() {
+                    self.ensure_window(event_loop);
+                    if let Some(win) = &self.window {
+                        win.set_title(&self.current_title);
+                        win.set_visible(true);
+                        win.request_redraw();
+                    }
+                    self.redraw();
+                } else if let Some(win) = &self.window {
+                    // Hide window cleanly for tracks with no cover art.
+                    win.set_visible(false);
+                }
+            }
+            CoverWindowEvent::SetTitle(title) => {
+                self.current_title = title;
+                if let Some(win) = &self.window {
+                    win.set_title(&self.current_title);
+                }
+            }
+            CoverWindowEvent::Close => {
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                let _ = self.cmd_tx.send(Command::Quit);
+                event_loop.exit();
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                // Allow dragging the borderless window smoothly from anywhere inside it.
+                if let Some(win) = &self.window {
+                    let _ = win.drag_window();
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event: key_event, ..
+            } => {
+                if key_event.state == ElementState::Pressed
+                    && let Some(cmd) = map_winit_key(&key_event, self.modifiers)
+                {
+                    let is_quit = cmd == Command::Quit;
+                    let _ = self.cmd_tx.send(cmd);
+                    if is_quit {
+                        event_loop.exit();
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn map_winit_key(event: &KeyEvent, modifiers: ModifiersState) -> Option<Command> {
+    if modifiers.control_key()
+        && let Key::Character(c) = &event.logical_key
+        && c.eq_ignore_ascii_case("c")
+    {
+        return Some(Command::Quit);
+    }
+
+    match &event.logical_key {
+        Key::Named(NamedKey::Space) => Some(Command::TogglePause),
+        Key::Named(NamedKey::ArrowLeft) => Some(Command::Seek(-5.0)),
+        Key::Named(NamedKey::ArrowRight) => Some(Command::Seek(5.0)),
+        Key::Named(NamedKey::ArrowDown) => Some(Command::Seek(-60.0)),
+        Key::Named(NamedKey::ArrowUp) => Some(Command::Seek(60.0)),
+        Key::Named(NamedKey::Enter) => Some(Command::NextTrack),
+        Key::Named(NamedKey::Escape) => Some(Command::Quit),
+        Key::Character(s) => match s.as_str() {
+            " " | "p" | "P" => Some(Command::TogglePause),
+            "9" | "-" | "_" => Some(Command::VolumeDelta(-VOLUME_STEP)),
+            "0" | "+" | "=" => Some(Command::VolumeDelta(VOLUME_STEP)),
+            "m" | "M" => Some(Command::ToggleMute),
+            "<" => Some(Command::PrevTrack),
+            ">" => Some(Command::NextTrack),
+            "q" | "Q" => Some(Command::Quit),
+            _ => None,
+        },
+        _ => None,
+    }
+}

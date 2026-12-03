@@ -1,0 +1,546 @@
+use std::fs::File;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use symphonia::core::codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOptions, well_known};
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::{
+    MetadataContainer, MetadataOptions, StandardTag, StandardVisualKey, Visual,
+};
+use symphonia::core::units::{Time, TimeBase, Timestamp};
+use symphonia_opus::OpusDecoder;
+
+/// Build a shared codec registry containing all enabled Symphonia codecs plus pure-Rust Opus.
+fn codec_registry() -> &'static CodecRegistry {
+    static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
+        registry
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TrackTags {
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub title: Option<String>,
+    pub track: Option<String>,
+    pub date: Option<String>,
+    pub genre: Option<String>,
+}
+
+impl TrackTags {
+    pub fn is_empty(&self) -> bool {
+        self.artist.is_none()
+            && self.album.is_none()
+            && self.title.is_none()
+            && self.track.is_none()
+            && self.date.is_none()
+            && self.genre.is_none()
+    }
+
+    /// Return present tags in canonical display order.
+    pub fn entries(&self) -> Vec<(&'static str, &str)> {
+        let mut out = Vec::with_capacity(6);
+        if let Some(v) = &self.artist {
+            out.push(("Artist", v.as_str()));
+        }
+        if let Some(v) = &self.album {
+            out.push(("Album", v.as_str()));
+        }
+        if let Some(v) = &self.title {
+            out.push(("Title", v.as_str()));
+        }
+        if let Some(v) = &self.track {
+            out.push(("Track", v.as_str()));
+        }
+        if let Some(v) = &self.date {
+            out.push(("Date", v.as_str()));
+        }
+        if let Some(v) = &self.genre {
+            out.push(("Genre", v.as_str()));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EmbeddedCover {
+    pub label: String,
+    pub format_hint: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackInfo {
+    pub codec_name: String,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub duration_secs: Option<f64>,
+    pub bitrate_kbps: Option<u32>,
+    pub tags: TrackTags,
+    pub embedded_cover: Option<EmbeddedCover>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DecodeEvent {
+    Samples { timestamp_secs: f64 },
+    Eof,
+}
+
+pub struct TrackDecoder {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn AudioDecoder>,
+    track_id: u32,
+    time_base: Option<TimeBase>,
+    pub info: TrackInfo,
+}
+
+impl TrackDecoder {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let file =
+            File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+        let file_size = file.metadata().ok().map(|m| m.len());
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+
+        let fmt_opts = FormatOptions::default();
+        let meta_opts = MetadataOptions::default();
+
+        let mut format = symphonia::default::get_probe()
+            .probe(&hint, mss, fmt_opts, meta_opts)
+            .map_err(|e| {
+                format!("unsupported or unreadable audio file '{}': {e}", path.display())
+            })?;
+
+        let track = format
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| format!("no audio track found in '{}'", path.display()))?;
+
+        let track_id = track.id;
+        let time_base = track.time_base;
+        let num_frames = track.num_frames;
+
+        let codec_params = track
+            .codec_params
+            .as_ref()
+            .and_then(|p| p.audio())
+            .ok_or_else(|| format!("missing audio codec parameters in '{}'", path.display()))?
+            .clone();
+
+        // Extract tags and visuals across all metadata revisions (probed ID3/APE + container tags).
+        let mut tags = TrackTags::default();
+        let mut embedded_cover: Option<EmbeddedCover> = None;
+        {
+            let mut metadata = format.metadata();
+            loop {
+                if let Some(rev) = metadata.current() {
+                    extract_tags_from_container(&rev.media, &mut tags);
+                    if embedded_cover.is_none() {
+                        embedded_cover = extract_cover_from_container(&rev.media);
+                    }
+                    for per_track in &rev.per_track {
+                        if per_track.track_id == u64::from(track_id) {
+                            extract_tags_from_container(&per_track.metadata, &mut tags);
+                            if embedded_cover.is_none() {
+                                embedded_cover = extract_cover_from_container(&per_track.metadata);
+                            }
+                        }
+                    }
+                }
+                if metadata.pop().is_none() {
+                    break;
+                }
+            }
+        }
+
+        let sample_rate = codec_params
+            .sample_rate
+            .ok_or_else(|| format!("unknown sample rate in '{}'", path.display()))?;
+
+        let channels = codec_params
+            .channels
+            .as_ref()
+            .map(|c| c.count())
+            .unwrap_or(2);
+
+        let codec_name = codec_display_name(codec_params.codec);
+
+        let duration_secs = match (num_frames, time_base) {
+            (Some(frames), Some(tb)) => {
+                Timestamp::try_from(frames)
+                    .ok()
+                    .and_then(|ts| tb.calc_time(ts))
+                    .map(|t| t.as_secs_f64())
+                    .or_else(|| {
+                        if sample_rate > 0 {
+                            Some(frames as f64 / sample_rate as f64)
+                        } else {
+                            None
+                        }
+                    })
+            }
+            (Some(frames), None) if sample_rate > 0 => Some(frames as f64 / sample_rate as f64),
+            _ => None,
+        };
+
+        let bitrate_kbps = match (file_size, duration_secs) {
+            (Some(bytes), Some(dur)) if dur > 0.1 => {
+                // Subtract embedded artwork size for a cleaner average audio bitrate estimate.
+                let cover_bytes = embedded_cover
+                    .as_ref()
+                    .map(|c| c.data.len() as u64)
+                    .unwrap_or(0);
+                let audio_bytes = bytes.saturating_sub(cover_bytes);
+                let kbps = ((audio_bytes as f64 * 8.0) / dur / 1000.0).round() as u32;
+                if kbps > 0 { Some(kbps) } else { None }
+            }
+            _ => None,
+        };
+
+        let decoder = codec_registry()
+            .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
+            .map_err(|e| format!("failed to initialize decoder for '{}': {e}", path.display()))?;
+
+        let info = TrackInfo {
+            codec_name,
+            sample_rate,
+            channels,
+            duration_secs,
+            bitrate_kbps,
+            tags,
+            embedded_cover,
+        };
+
+        Ok(Self {
+            format,
+            decoder,
+            track_id,
+            time_base,
+            info,
+        })
+    }
+
+    /// Decode the next packet belonging to the audio track into interleaved `f32` samples.
+    pub fn decode_next(&mut self, out: &mut Vec<f32>) -> Result<DecodeEvent, String> {
+        out.clear();
+
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => return Ok(DecodeEvent::Eof),
+                Err(SymphoniaError::IoError(err))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    return Ok(DecodeEvent::Eof);
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(err) => return Err(format!("demux error: {err}")),
+            };
+
+            if packet.track_id != self.track_id {
+                continue;
+            }
+
+            let pts = packet.pts;
+            match self.decoder.decode(&packet) {
+                Ok(decoded) => {
+                    if decoded.frames() == 0 {
+                        continue;
+                    }
+                    decoded.copy_to_vec_interleaved(out);
+                    let timestamp_secs = self
+                        .time_base
+                        .and_then(|tb| tb.calc_time(pts))
+                        .map(|t| t.as_secs_f64())
+                        .unwrap_or(0.0);
+                    return Ok(DecodeEvent::Samples { timestamp_secs });
+                }
+                Err(SymphoniaError::DecodeError(_)) => {
+                    // Skip corrupt frame and continue playback like mpv.
+                    continue;
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(err) => return Err(format!("decode error: {err}")),
+            }
+        }
+    }
+
+    /// Seek to an absolute timestamp in seconds, returning the actual landed timestamp.
+    pub fn seek(&mut self, target_secs: f64) -> Result<f64, String> {
+        let clamped = clamp_seek_target(target_secs, self.info.duration_secs);
+        let time = Time::try_from_secs_f64(clamped)
+            .ok_or_else(|| format!("invalid seek timestamp: {clamped}"))?;
+
+        let seeked = self
+            .format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(self.track_id),
+                },
+            )
+            .map_err(|e| format!("seek failed: {e}"))?;
+
+        self.decoder.reset();
+
+        let actual_secs = self
+            .time_base
+            .and_then(|tb| tb.calc_time(seeked.actual_ts))
+            .map(|t| t.as_secs_f64())
+            .unwrap_or(clamped);
+
+        Ok(actual_secs)
+    }
+}
+
+/// Clamp a seek target into `[0.0, duration - 0.1]` when duration is known.
+pub fn clamp_seek_target(target_secs: f64, duration_secs: Option<f64>) -> f64 {
+    let non_neg = target_secs.max(0.0);
+    match duration_secs {
+        Some(dur) if dur > 0.2 => non_neg.min((dur - 0.1).max(0.0)),
+        Some(dur) => non_neg.min(dur.max(0.0)),
+        None => non_neg,
+    }
+}
+
+fn codec_display_name(codec: AudioCodecId) -> String {
+    match codec {
+        well_known::CODEC_ID_MP3 => "mp3".to_string(),
+        well_known::CODEC_ID_MP2 => "mp2".to_string(),
+        well_known::CODEC_ID_MP1 => "mp1".to_string(),
+        well_known::CODEC_ID_FLAC => "flac".to_string(),
+        well_known::CODEC_ID_VORBIS => "vorbis".to_string(),
+        well_known::CODEC_ID_OPUS => "opus".to_string(),
+        well_known::CODEC_ID_AAC => "aac".to_string(),
+        well_known::CODEC_ID_ALAC => "alac".to_string(),
+        well_known::CODEC_ID_PCM_S16LE
+        | well_known::CODEC_ID_PCM_S16BE
+        | well_known::CODEC_ID_PCM_S24LE
+        | well_known::CODEC_ID_PCM_S24BE
+        | well_known::CODEC_ID_PCM_S32LE
+        | well_known::CODEC_ID_PCM_S32BE
+        | well_known::CODEC_ID_PCM_F32LE
+        | well_known::CODEC_ID_PCM_F32BE
+        | well_known::CODEC_ID_PCM_F64LE
+        | well_known::CODEC_ID_PCM_F64BE
+        | well_known::CODEC_ID_PCM_U8 => "pcm".to_string(),
+        _ => "audio".to_string(),
+    }
+}
+
+fn extract_tags_from_container(container: &MetadataContainer, tags: &mut TrackTags) {
+    for tag in &container.tags {
+        let Some(std_tag) = &tag.std else {
+            continue;
+        };
+        match std_tag {
+            StandardTag::Artist(v) if tags.artist.is_none() => {
+                set_non_empty(&mut tags.artist, v.to_string());
+            }
+            StandardTag::AlbumArtist(v) if tags.artist.is_none() => {
+                set_non_empty(&mut tags.artist, v.to_string());
+            }
+            StandardTag::Album(v) if tags.album.is_none() => {
+                set_non_empty(&mut tags.album, v.to_string());
+            }
+            StandardTag::TrackTitle(v) if tags.title.is_none() => {
+                set_non_empty(&mut tags.title, v.to_string());
+            }
+            StandardTag::TrackNumber(v) if tags.track.is_none() => {
+                set_non_empty(&mut tags.track, v.to_string());
+            }
+            StandardTag::ReleaseDate(v)
+            | StandardTag::OriginalReleaseDate(v)
+            | StandardTag::RecordingDate(v)
+                if tags.date.is_none() =>
+            {
+                set_non_empty(&mut tags.date, v.to_string());
+            }
+            StandardTag::ReleaseYear(y)
+            | StandardTag::OriginalReleaseYear(y)
+            | StandardTag::RecordingYear(y)
+                if tags.date.is_none() =>
+            {
+                set_non_empty(&mut tags.date, y.to_string());
+            }
+            StandardTag::Genre(v) if tags.genre.is_none() => {
+                set_non_empty(&mut tags.genre, v.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn set_non_empty(slot: &mut Option<String>, val: String) {
+    let trimmed = val.trim();
+    if !trimmed.is_empty() {
+        *slot = Some(trimmed.to_string());
+    }
+}
+
+fn extract_cover_from_container(container: &MetadataContainer) -> Option<EmbeddedCover> {
+    let visuals = &container.visuals;
+    if visuals.is_empty() {
+        return None;
+    }
+
+    let chosen: &Visual = visuals
+        .iter()
+        .find(|v| v.usage == Some(StandardVisualKey::FrontCover))
+        .unwrap_or(&visuals[0]);
+
+    if chosen.data.is_empty() {
+        return None;
+    }
+
+    let label = match chosen.usage {
+        Some(StandardVisualKey::FrontCover) => "Cover (front)".to_string(),
+        Some(StandardVisualKey::BackCover) => "Cover (back)".to_string(),
+        Some(other) => format!("{other:?}"),
+        None => "Cover (front)".to_string(),
+    };
+
+    let format_hint = chosen
+        .media_type
+        .as_deref()
+        .map(short_media_type)
+        .unwrap_or_else(|| "image".to_string());
+
+    Some(EmbeddedCover {
+        label,
+        format_hint,
+        data: chosen.data.to_vec(),
+    })
+}
+
+fn short_media_type(mime: &str) -> String {
+    let lower = mime.to_ascii_lowercase();
+    if lower.contains("jpeg") || lower.contains("jpg") {
+        "jpeg".to_string()
+    } else if lower.contains("png") {
+        "png".to_string()
+    } else if lower.contains("webp") {
+        "webp".to_string()
+    } else if lower.contains("gif") {
+        "gif".to_string()
+    } else if lower.contains("bmp") {
+        "bmp".to_string()
+    } else {
+        lower.trim_start_matches("image/").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Generate a minimal valid stereo 16-bit PCM WAV file containing a 440 Hz sine wave.
+    fn write_test_wav(path: &Path, sample_rate: u32, duration_secs: f32) {
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let num_frames = (sample_rate as f32 * duration_secs) as u32;
+        let data_bytes = num_frames * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let block_align = channels * (bits_per_sample / 8);
+
+        let mut f = File::create(path).unwrap();
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        f.write_all(b"WAVE").unwrap();
+
+        f.write_all(b"fmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+        f.write_all(&channels.to_le_bytes()).unwrap();
+        f.write_all(&sample_rate.to_le_bytes()).unwrap();
+        f.write_all(&byte_rate.to_le_bytes()).unwrap();
+        f.write_all(&block_align.to_le_bytes()).unwrap();
+        f.write_all(&bits_per_sample.to_le_bytes()).unwrap();
+
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_bytes.to_le_bytes()).unwrap();
+
+        for i in 0..num_frames {
+            let t = i as f32 / sample_rate as f32;
+            let s = (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            let pcm = (s * 16_000.0) as i16;
+            f.write_all(&pcm.to_le_bytes()).unwrap();
+            f.write_all(&pcm.to_le_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn decode_and_seek_generated_wav() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "plim_test_{}_{}.wav",
+            std::process::id(),
+            "decode_seek"
+        ));
+        write_test_wav(&tmp_path, 44_100, 0.5);
+
+        let mut decoder = TrackDecoder::open(&tmp_path).expect("open wav");
+        assert_eq!(decoder.info.codec_name, "pcm");
+        assert_eq!(decoder.info.sample_rate, 44_100);
+        assert_eq!(decoder.info.channels, 2);
+        let dur = decoder.info.duration_secs.expect("duration present");
+        assert!((dur - 0.5).abs() < 0.02, "unexpected duration {dur}");
+
+        let mut buf = Vec::new();
+        let mut total_samples = 0usize;
+        let mut peak = 0.0f32;
+        loop {
+            match decoder.decode_next(&mut buf).expect("decode") {
+                DecodeEvent::Samples { .. } => {
+                    total_samples += buf.len();
+                    for &s in &buf {
+                        peak = peak.max(s.abs());
+                    }
+                }
+                DecodeEvent::Eof => break,
+            }
+        }
+        assert!(
+            total_samples >= 44_100,
+            "expected ~44100 interleaved samples"
+        );
+        assert!(peak > 0.3 && peak < 0.7, "unexpected sine amplitude {peak}");
+
+        // Seek back to 0.25s and verify decoding resumes cleanly
+        let landed = decoder.seek(0.25).expect("seek");
+        assert!((landed - 0.25).abs() < 0.05, "unexpected seek pos {landed}");
+        match decoder.decode_next(&mut buf).expect("decode after seek") {
+            DecodeEvent::Samples { .. } => assert!(!buf.is_empty()),
+            DecodeEvent::Eof => panic!("unexpected EOF right after seeking to 0.25s"),
+        }
+
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn seek_clamping() {
+        assert_eq!(clamp_seek_target(-10.0, Some(100.0)), 0.0);
+        assert_eq!(clamp_seek_target(50.0, Some(100.0)), 50.0);
+        assert!((clamp_seek_target(120.0, Some(100.0)) - 99.9).abs() < 1e-6);
+        assert_eq!(clamp_seek_target(120.0, None), 120.0);
+    }
+}

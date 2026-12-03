@@ -10,7 +10,8 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{
-    MetadataContainer, MetadataOptions, StandardTag, StandardVisualKey, Visual,
+    MetadataContainer, MetadataOptions, MetadataRevision, StandardTag, StandardVisualKey, Visual,
+    well_known as meta_well_known,
 };
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 use symphonia_opus::OpusDecoder;
@@ -139,28 +140,35 @@ impl TrackDecoder {
             .ok_or_else(|| format!("missing audio codec parameters in '{}'", path.display()))?
             .clone();
 
-        // Extract tags and visuals across all metadata revisions (probed ID3/APE + container tags).
-        let mut tags = TrackTags::default();
-        let mut embedded_cover: Option<EmbeddedCover> = None;
+        // Extract tags and visuals across all metadata revisions, prioritizing rich formats
+        // (ID3v2, APEv2, Vorbis, FLAC, MP4, etc.) over legacy 30-byte-truncated ID3v1 tags.
+        let mut revisions: Vec<MetadataRevision> = Vec::new();
         {
             let mut metadata = format.metadata();
             loop {
                 if let Some(rev) = metadata.current() {
-                    extract_tags_from_container(&rev.media, &mut tags);
-                    if embedded_cover.is_none() {
-                        embedded_cover = extract_cover_from_container(&rev.media);
-                    }
-                    for per_track in &rev.per_track {
-                        if per_track.track_id == u64::from(track_id) {
-                            extract_tags_from_container(&per_track.metadata, &mut tags);
-                            if embedded_cover.is_none() {
-                                embedded_cover = extract_cover_from_container(&per_track.metadata);
-                            }
-                        }
-                    }
+                    revisions.push(rev.clone());
                 }
                 if metadata.pop().is_none() {
                     break;
+                }
+            }
+        }
+        revisions.sort_by_key(|rev| metadata_priority(rev));
+
+        let mut tags = TrackTags::default();
+        let mut embedded_cover: Option<EmbeddedCover> = None;
+        for rev in &revisions {
+            extract_tags_from_container(&rev.media, &mut tags);
+            if embedded_cover.is_none() {
+                embedded_cover = extract_cover_from_container(&rev.media);
+            }
+            for per_track in &rev.per_track {
+                if per_track.track_id == u64::from(track_id) {
+                    extract_tags_from_container(&per_track.metadata, &mut tags);
+                    if embedded_cover.is_none() {
+                        embedded_cover = extract_cover_from_container(&per_track.metadata);
+                    }
                 }
             }
         }
@@ -344,6 +352,15 @@ fn codec_display_name(codec: AudioCodecId) -> String {
         | well_known::CODEC_ID_PCM_F64BE
         | well_known::CODEC_ID_PCM_U8 => "pcm".to_string(),
         _ => "audio".to_string(),
+    }
+}
+
+fn metadata_priority(rev: &MetadataRevision) -> u8 {
+    match rev.info.metadata {
+        // ID3v1 truncates title/artist/album to 30 bytes — always use it only as a last fallback.
+        meta_well_known::METADATA_ID_ID3V1 => 2,
+        meta_well_known::METADATA_ID_APEV1 => 1,
+        _ => 0,
     }
 }
 

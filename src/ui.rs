@@ -14,15 +14,25 @@ use crate::decoder::TrackInfo;
 
 pub const VOLUME_STEP: i32 = 5;
 
-const HELP_LINES: &[&str] = &[
-    "─────────────────────────────────────────────────────────",
-    "  Space / p   Pause / resume     ← / →     Seek -5s/+5s  ",
-    "  ↓ / ↑       Seek -60s/+60s     9 / 0     Volume - / +  ",
-    "  - / +       Volume - / +       m         Toggle mute   ",
-    "  < / >       Prev / Next        Enter     Next track    ",
-    "  Ctrl+Z      Suspend (bg)       q / Esc   Quit          ",
-    "──────────────── Press ? or Esc to dismiss ──────────────",
+const HELP_ROWS: &[(&str, &str, &str, &str)] = &[
+    ("Space / p", "Pause / resume", "← / →", "Seek -5s/+5s"),
+    ("↓ / ↑", "Seek -60s/+60s", "9 / 0", "Volume - / +"),
+    ("- / +", "Volume - / +", "m", "Toggle mute"),
+    ("< / >", "Prev / Next", "Enter", "Next track"),
+    ("Ctrl+Z", "Suspend (bg)", "q / Esc", "Quit"),
 ];
+const HELP_LINE_COUNT: usize = 7;
+
+// Standard 16-color / SGR styling helpers (theme-native, graceful fallback when NO_COLOR or non-TTY).
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+const DIM: &str = "\x1b[2m";
+const ITALIC: &str = "\x1b[3m";
+const BOLD_ITALIC: &str = "\x1b[1;3m";
+const CYAN: &str = "\x1b[36m";
+const MAGENTA: &str = "\x1b[35m";
+const BOLD_MAGENTA: &str = "\x1b[1;35m";
+const YELLOW: &str = "\x1b[33m";
 
 static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TITLE_PUSHED: AtomicBool = AtomicBool::new(false);
@@ -70,6 +80,11 @@ pub fn stdout_supports_ansi() -> bool {
     std::env::var("TERM")
         .map(|t| !t.eq_ignore_ascii_case("dumb"))
         .unwrap_or(true)
+}
+
+/// Returns `true` when ANSI color/style sequences should be emitted (respects `NO_COLOR`).
+pub fn use_ansi_style() -> bool {
+    stdout_supports_ansi() && std::env::var_os("NO_COLOR").is_none()
 }
 
 /// Suspend the current process via `SIGTSTP` on Unix (standard `Ctrl+Z` job control).
@@ -252,6 +267,54 @@ pub fn set_terminal_title(title: &str) {
     let _ = out.flush();
 }
 
+/// Format the stylized header title line (`♪  Title — Artist (1/18)`), using bold-italic styling
+/// when ANSI is active and falling back cleanly to plain text otherwise.
+pub fn format_track_title_line(
+    path: &Path,
+    track: &TrackInfo,
+    track_idx: usize,
+    total_tracks: usize,
+    styled: bool,
+) -> String {
+    let title = track
+        .tags
+        .title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .or_else(|| path.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("track")
+        });
+
+    let artist = track
+        .tags
+        .artist
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+
+    let queue_suffix = if total_tracks > 1 {
+        format!(" ({}/{})", track_idx + 1, total_tracks)
+    } else {
+        String::new()
+    };
+
+    if styled {
+        match artist {
+            Some(a) => format!(
+                "{CYAN}♪{RESET}  {BOLD_ITALIC}{title}{RESET} {DIM}—{RESET} {ITALIC}{a}{RESET}{DIM}{queue_suffix}{RESET}"
+            ),
+            None => format!("{CYAN}♪{RESET}  {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}"),
+        }
+    } else {
+        match artist {
+            Some(a) => format!("♪  {title} — {a}{queue_suffix}"),
+            None => format!("♪  {title}{queue_suffix}"),
+        }
+    }
+}
+
 /// Print track header according to the selected output verbosity mode.
 pub fn print_track_header(
     path: &Path,
@@ -266,74 +329,83 @@ pub fn print_track_header(
         return;
     }
 
+    let styled = use_ansi_style();
     let mut out = io::stdout().lock();
 
+    let title_line = format_track_title_line(path, track, track_idx, total_tracks, styled);
+    let _ = write!(out, "{title_line}\r\n");
+
     if verbosity == OutputVerbosity::Minimal {
-        let label = track_short_label(path, track);
-        if total_tracks > 1 {
-            let _ = write!(out, "Playing: {label} ({}/{})\r\n", track_idx + 1, total_tracks);
-        } else {
-            let _ = write!(out, "Playing: {label}\r\n");
-        }
         let _ = out.flush();
         return;
     }
 
-    let display_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_else(|| path.to_str().unwrap_or("track"));
-
-    if total_tracks > 1 {
-        let _ = write!(
-            out,
-            "Playing: {} ({}/{})\r\n",
-            display_name,
-            track_idx + 1,
-            total_tracks
-        );
-    }
-
     if let Some(c) = cover {
-        let _ = write!(
-            out,
-            "● Image  '{}' ({} {}x{})\r\n",
-            c.label, c.format_name, c.width, c.height
-        );
+        if styled {
+            let _ = write!(
+                out,
+                "{CYAN}●{RESET} {BOLD}Image{RESET}  {DIM}'{}' ({} {}x{}){RESET}\r\n",
+                c.label, c.format_name, c.width, c.height
+            );
+        } else {
+            let _ = write!(
+                out,
+                "● Image  '{}' ({} {}x{})\r\n",
+                c.label, c.format_name, c.width, c.height
+            );
+        }
     }
 
-    match track.bitrate_kbps {
-        Some(kbps) => {
-            let _ = write!(
-                out,
-                "● Audio  ({} {}ch {} Hz {} kbps)\r\n",
-                track.codec_name, track.channels, track.sample_rate, kbps
-            );
-        }
-        None => {
-            let _ = write!(
-                out,
-                "● Audio  ({} {}ch {} Hz)\r\n",
-                track.codec_name, track.channels, track.sample_rate
-            );
-        }
+    let audio_detail = match track.bitrate_kbps {
+        Some(kbps) => format!(
+            "({} {}ch {} Hz {} kbps)",
+            track.codec_name, track.channels, track.sample_rate, kbps
+        ),
+        None => format!(
+            "({} {}ch {} Hz)",
+            track.codec_name, track.channels, track.sample_rate
+        ),
+    };
+    if styled {
+        let _ = write!(out, "{CYAN}●{RESET} {BOLD}Audio{RESET}  {DIM}{audio_detail}{RESET}\r\n");
+    } else {
+        let _ = write!(out, "● Audio  {audio_detail}\r\n");
     }
 
     if !track.tags.is_empty() {
-        let _ = write!(out, "File tags:\r\n");
+        if styled {
+            let _ = write!(out, "{BOLD}File tags:{RESET}\r\n");
+        } else {
+            let _ = write!(out, "File tags:\r\n");
+        }
         for (key, val) in track.tags.entries() {
-            let _ = write!(out, "  {key}: {val}\r\n");
+            if styled {
+                let _ = write!(out, "  {CYAN}{key}:{RESET} {val}\r\n");
+            } else {
+                let _ = write!(out, "  {key}: {val}\r\n");
+            }
         }
     }
 
-    let _ = write!(
-        out,
-        "AO: [{}] {}Hz {} {}ch\r\n",
-        ao.host_name,
-        ao.sample_rate,
-        ao.channel_layout_name(),
-        ao.channels
-    );
+    if styled {
+        let _ = write!(
+            out,
+            "{MAGENTA}AO:{RESET} {DIM}[{}] {}Hz {} {}ch{RESET}\r\n",
+            ao.host_name,
+            ao.sample_rate,
+            ao.channel_layout_name(),
+            ao.channels
+        );
+    } else {
+        let _ = write!(
+            out,
+            "AO: [{}] {}Hz {} {}ch\r\n",
+            ao.host_name,
+            ao.sample_rate,
+            ao.channel_layout_name(),
+            ao.channels
+        );
+    }
     let _ = out.flush();
 }
 
@@ -350,41 +422,79 @@ pub fn format_time(secs: f64) -> String {
     format!("{hours:02}:{mins:02}:{seconds:02}")
 }
 
-/// Format the inline `mpv`-style playback status line.
+/// Format the inline `mpv`-style playback status line (plain text).
+#[cfg(test)]
 pub fn format_status_line(
     pos_secs: f64,
     duration_secs: Option<f64>,
     paused: bool,
     transient_osd: Option<&str>,
 ) -> String {
+    format_status_line_impl(pos_secs, duration_secs, paused, transient_osd, false)
+}
+
+fn format_status_line_impl(
+    pos_secs: f64,
+    duration_secs: Option<f64>,
+    paused: bool,
+    transient_osd: Option<&str>,
+    styled: bool,
+) -> String {
     let pos = match duration_secs {
         Some(dur) => pos_secs.clamp(0.0, dur.max(0.0)),
         None => pos_secs.max(0.0),
     };
 
-    let prefix = if paused { "(Paused) " } else { "" };
+    let prefix = if paused {
+        if styled {
+            format!("{BOLD_MAGENTA}(Paused){RESET} ")
+        } else {
+            "(Paused) ".to_string()
+        }
+    } else {
+        String::new()
+    };
 
     let mut line = match duration_secs {
         Some(dur) if dur > 0.0 => {
             let pct = ((pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32;
-            format!(
-                "{prefix}A: {} / {} ({pct}%)",
-                format_time(pos),
-                format_time(dur)
-            )
+            if styled {
+                format!(
+                    "{prefix}{BOLD}A:{RESET} {} {DIM}/{RESET} {} {DIM}({pct}%){RESET}",
+                    format_time(pos),
+                    format_time(dur)
+                )
+            } else {
+                format!(
+                    "{prefix}A: {} / {} ({pct}%)",
+                    format_time(pos),
+                    format_time(dur)
+                )
+            }
         }
-        _ => format!("{prefix}A: {}", format_time(pos)),
+        _ => {
+            if styled {
+                format!("{prefix}{BOLD}A:{RESET} {}", format_time(pos))
+            } else {
+                format!("{prefix}A: {}", format_time(pos))
+            }
+        }
     };
 
     if let Some(osd) = transient_osd {
-        line.push_str("  ");
-        line.push_str(osd);
+        if styled {
+            line.push_str(&format!("  {YELLOW}{osd}{RESET}"));
+        } else {
+            line.push_str("  ");
+            line.push_str(osd);
+        }
     }
 
     line
 }
 
-/// Format the single-line super-minimal status line.
+/// Format the single-line super-minimal status line (plain text).
+#[cfg(test)]
 pub fn format_super_minimal_line(
     track_label: &str,
     track_idx: usize,
@@ -394,12 +504,46 @@ pub fn format_super_minimal_line(
     paused: bool,
     transient_osd: Option<&str>,
 ) -> String {
+    format_super_minimal_line_impl(
+        track_label,
+        track_idx,
+        total_tracks,
+        pos_secs,
+        duration_secs,
+        paused,
+        transient_osd,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_super_minimal_line_impl(
+    track_label: &str,
+    track_idx: usize,
+    total_tracks: usize,
+    pos_secs: f64,
+    duration_secs: Option<f64>,
+    paused: bool,
+    transient_osd: Option<&str>,
+    styled: bool,
+) -> String {
     let pos = match duration_secs {
         Some(dur) => pos_secs.clamp(0.0, dur.max(0.0)),
         None => pos_secs.max(0.0),
     };
 
-    let icon = if paused { "⏸" } else { "▶" };
+    let icon = if styled {
+        if paused {
+            format!("{BOLD_MAGENTA}⏸{RESET}")
+        } else {
+            format!("{CYAN}▶{RESET}")
+        }
+    } else if paused {
+        "⏸".to_string()
+    } else {
+        "▶".to_string()
+    };
+
     let queue_tag = if total_tracks > 1 {
         format!(" [{}/{}]", track_idx + 1, total_tracks)
     } else {
@@ -409,18 +553,39 @@ pub fn format_super_minimal_line(
     let mut line = match duration_secs {
         Some(dur) if dur > 0.0 => {
             let pct = ((pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32;
-            format!(
-                "{icon} {track_label}{queue_tag}  {} / {} ({pct}%)",
-                format_time(pos),
-                format_time(dur)
-            )
+            if styled {
+                format!(
+                    "{icon} {ITALIC}{track_label}{RESET}{DIM}{queue_tag}{RESET}  {} {DIM}/{RESET} {} {DIM}({pct}%){RESET}",
+                    format_time(pos),
+                    format_time(dur)
+                )
+            } else {
+                format!(
+                    "{icon} {track_label}{queue_tag}  {} / {} ({pct}%)",
+                    format_time(pos),
+                    format_time(dur)
+                )
+            }
         }
-        _ => format!("{icon} {track_label}{queue_tag}  {}", format_time(pos)),
+        _ => {
+            if styled {
+                format!(
+                    "{icon} {ITALIC}{track_label}{RESET}{DIM}{queue_tag}{RESET}  {}",
+                    format_time(pos)
+                )
+            } else {
+                format!("{icon} {track_label}{queue_tag}  {}", format_time(pos))
+            }
+        }
     };
 
     if let Some(osd) = transient_osd {
-        line.push_str("  ");
-        line.push_str(osd);
+        if styled {
+            line.push_str(&format!("  {YELLOW}{osd}{RESET}"));
+        } else {
+            line.push_str("  ");
+            line.push_str(osd);
+        }
     }
 
     line
@@ -478,9 +643,10 @@ impl StatusLine {
             self.transient = None;
         }
         let osd = self.transient.as_ref().map(|(s, _)| s.as_str());
+        let styled = use_ansi_style();
 
         match self.verbosity {
-            OutputVerbosity::SuperMinimal => format_super_minimal_line(
+            OutputVerbosity::SuperMinimal => format_super_minimal_line_impl(
                 &self.track_label,
                 self.track_idx,
                 self.total_tracks,
@@ -488,9 +654,10 @@ impl StatusLine {
                 duration_secs,
                 paused,
                 osd,
+                styled,
             ),
             OutputVerbosity::Normal | OutputVerbosity::Minimal => {
-                format_status_line(pos_secs, duration_secs, paused, osd)
+                format_status_line_impl(pos_secs, duration_secs, paused, osd, styled)
             }
         }
     }
@@ -533,6 +700,7 @@ impl StatusLine {
         if self.help_visible {
             return;
         }
+        let styled = use_ansi_style();
         let mut out = io::stdout().lock();
         // Ensure status line is printed on the current row first.
         if !self.has_printed {
@@ -542,10 +710,39 @@ impl StatusLine {
         // Print help lines directly below the status line (without trailing newline on the last
         // line), then move the cursor back up to the status line row so playback status keeps
         // updating live right above the help box.
-        for line in HELP_LINES {
-            let _ = write!(out, "\r\n{line}\x1b[K");
+        if styled {
+            let _ = write!(
+                out,
+                "\r\n{DIM}─────────────────────────────────────────────────────────{RESET}\x1b[K"
+            );
+            for (k1, d1, k2, d2) in HELP_ROWS {
+                let _ = write!(
+                    out,
+                    "\r\n  {CYAN}{k1:<9}{RESET}   {d1:<16}   {CYAN}{k2:<7}{RESET}   {d2}\x1b[K"
+                );
+            }
+            let _ = write!(
+                out,
+                "\r\n{DIM}──────────────── Press ? or Esc to dismiss ──────────────{RESET}\x1b[K"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "\r\n─────────────────────────────────────────────────────────\x1b[K"
+            );
+            for (k1, d1, k2, d2) in HELP_ROWS {
+                let _ = write!(out, "\r\n  {k1:<9}   {d1:<16}   {k2:<7}   {d2}\x1b[K");
+            }
+            let _ = write!(
+                out,
+                "\r\n──────────────── Press ? or Esc to dismiss ──────────────\x1b[K"
+            );
         }
-        let _ = write!(out, "\x1b[{}A\r{}\x1b[K", HELP_LINES.len(), self.last_rendered);
+        let _ = write!(
+            out,
+            "\x1b[{HELP_LINE_COUNT}A\r{}\x1b[K",
+            self.last_rendered
+        );
         let _ = out.flush();
         self.help_visible = true;
     }
@@ -701,6 +898,30 @@ mod tests {
             format_titlebar(Path::new("/music/demo_track.flac"), &untagged, 100.0, Some(200.0)),
             "demo_track / 50%"
         );
+    }
+
+    #[test]
+    fn format_track_title_line_plain_and_styled() {
+        let info = TrackInfo {
+            codec_name: "mp3".into(),
+            sample_rate: 48000,
+            channels: 2,
+            duration_secs: Some(300.0),
+            bitrate_kbps: Some(320),
+            tags: TrackTags {
+                artist: Some("Machine Girl".into()),
+                title: Some("Glass Ocean".into()),
+                ..Default::default()
+            },
+            embedded_cover: None,
+        };
+        assert_eq!(
+            format_track_title_line(Path::new("01.mp3"), &info, 0, 18, false),
+            "♪  Glass Ocean — Machine Girl (1/18)"
+        );
+        let styled = format_track_title_line(Path::new("01.mp3"), &info, 0, 1, true);
+        assert!(styled.contains("\x1b[1;3mGlass Ocean\x1b[0m"));
+        assert!(styled.contains("\x1b[3mMachine Girl\x1b[0m"));
     }
 
     #[test]

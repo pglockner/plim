@@ -71,8 +71,8 @@ Directories are scanned recursively and played in natural order (`2 - Track.flac
 
 ### Output Modes
 
-- **Default:** `mpv`-style inline track info, present tags only, audio output line, inline cover art (when supported), and a live `A: HH:MM:SS / HH:MM:SS (X%)` progress line.
-- **Minimal (`-q`, `--minimal`, `--quiet`):** One concise `Playing: Artist - Title` line per track plus the live progress line (suppresses tags, codec/AO info, and inline terminal cover art).
+- **Default:** Inline cover art (when supported), a stylized italic title line (`♪  Title — Artist`), `mpv`-style codec/image/AO lines, full-width single-column `File tags:`, and a live `A: HH:MM:SS / HH:MM:SS (X%)` progress line. Uses subtle theme-native ANSI styling (automatically disabled when `NO_COLOR` is set or stdout is not a TTY).
+- **Minimal (`-q`, `--minimal`, `--quiet`):** Stylized title line (`♪  Title — Artist`) plus the live progress line (suppresses tags, codec/AO info, and inline terminal cover art).
 - **Super-minimal (`-Q`, `--super-minimal`, `--single-line`):** One single line updated in place across the entire session (`▶ Artist - Title [1/8]  00:00:11 / 00:04:32 (4%)`).
 
 ### CLI Flags

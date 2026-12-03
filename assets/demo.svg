@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 430" width="780" height="430" role="img" aria-label="plim terminal playback demonstration">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 560" width="780" height="560" role="img" aria-label="plim terminal playback demonstration showing normal, minimal, and single-line modes">
   <defs>
     <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#14161f"/>
-      <stop offset="100%" stop-color="#0e1017"/>
+      <stop offset="0%" stop-color="#181a26"/>
+      <stop offset="100%" stop-color="#13151f"/>
     </linearGradient>
     <linearGradient id="coverSky" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#1b1464"/>
@@ -14,7 +14,7 @@
       <stop offset="100%" stop-color="#fb7185"/>
     </linearGradient>
     <clipPath id="coverClip">
-      <rect x="28" y="80" width="96" height="96" rx="6"/>
+      <rect x="24" y="76" width="112" height="112" rx="4"/>
     </clipPath>
     <style>
       .mono {
@@ -26,172 +26,228 @@
         font-size: 12.5px;
         fill: #94a3b8;
       }
-      .prompt { fill: #38bdf8; font-weight: 600; }
-      .cmd { fill: #f8fafc; }
-      .dot { fill: #22d3ee; }
-      .label { fill: #e2e8f0; font-weight: 600; }
-      .muted { fill: #94a3b8; }
-      .tag-key { fill: #7dd3fc; }
-      .tag-val { fill: #e2e8f0; }
-      .ao { fill: #a78bfa; }
-      .status { fill: #f8fafc; }
-      .osd { fill: #fbbf24; }
-      .paused { fill: #f472b6; font-weight: 600; }
-      .help-border { fill: #475569; }
-      .help-key { fill: #38bdf8; }
-      .help-desc { fill: #cbd5e1; }
-
-      /* 12-second seamless animation timeline */
-      .frame-1 { animation: f1 12s infinite; }
-      .frame-2 { animation: f2 12s infinite; }
-      .frame-3 { animation: f3 12s infinite; }
-      .frame-4 { animation: f4 12s infinite; }
-      .frame-5 { animation: f5 12s infinite; }
-
-      .t-4  { animation: t4 12s infinite; }
-      .t-5  { animation: t5 12s infinite; }
-      .t-12 { animation: t12 12s infinite; }
-
-      .help-box { animation: helpAnim 12s infinite; }
-
-      .eq1 { animation: eqA 0.9s ease-in-out infinite alternate; transform-origin: 112px 168px; }
-      .eq2 { animation: eqB 0.7s ease-in-out infinite alternate; transform-origin: 116px 168px; }
-      .eq3 { animation: eqC 1.1s ease-in-out infinite alternate; transform-origin: 120px 168px; }
-
-      @keyframes eqA { from { transform: scaleY(0.35); } to { transform: scaleY(1.0); } }
-      @keyframes eqB { from { transform: scaleY(0.95); } to { transform: scaleY(0.3); } }
-      @keyframes eqC { from { transform: scaleY(0.45); } to { transform: scaleY(0.9); } }
-
-      @keyframes f1 {
-        0%, 24.9% { opacity: 1; }
-        25%, 100% { opacity: 0; }
+      .badge-text {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        fill: #7dd3fc;
       }
-      @keyframes f2 {
-        0%, 24.9% { opacity: 0; }
-        25%, 44.9% { opacity: 1; }
-        45%, 100% { opacity: 0; }
+      .prompt { fill: #7aa2f7; font-weight: 600; }
+      .cmd { fill: #c0caf5; }
+      .cyan { fill: #7dcfff; }
+      .bold { fill: #e2e8f0; font-weight: 700; }
+      .bold-italic { fill: #f1f5f9; font-weight: 700; font-style: italic; }
+      .italic { fill: #cbd5e1; font-style: italic; }
+      .dim { fill: #78839f; }
+      .text { fill: #d8dee9; }
+      .magenta { fill: #bb9af7; }
+      .paused { fill: #bb9af7; font-weight: 700; }
+      .yellow { fill: #e0af68; }
+
+      /* 15-second seamless loop:
+         0%  - 66% : Default mode (normal stacked output + volume OSD + paused + ? help)
+         66% - 83% : Minimal mode (plim -q)
+         83% - 100%: Super-minimal single-line mode (plim -Q) */
+
+      .scene-normal { animation: sNormal 15s infinite; }
+      .scene-min    { animation: sMin 15s infinite; }
+      .scene-super  { animation: sSuper 15s infinite; }
+
+      .n-f1 { animation: nf1 15s infinite; }
+      .n-f2 { animation: nf2 15s infinite; }
+      .n-f3 { animation: nf3 15s infinite; }
+      .n-f4 { animation: nf4 15s infinite; }
+      .n-help { animation: nHelp 15s infinite; }
+
+      .t-4  { animation: t4 15s infinite; }
+      .t-5  { animation: t5 15s infinite; }
+      .t-12 { animation: t12 15s infinite; }
+      .t-13 { animation: t13 15s infinite; }
+
+      @keyframes sNormal {
+        0%, 65.9% { opacity: 1; }
+        66%, 100% { opacity: 0; }
       }
-      @keyframes f3 {
-        0%, 44.9% { opacity: 0; }
-        45%, 64.9% { opacity: 1; }
-        65%, 100% { opacity: 0; }
-      }
-      @keyframes f4 {
-        0%, 64.9% { opacity: 0; }
-        65%, 82.9% { opacity: 1; }
+      @keyframes sMin {
+        0%, 65.9% { opacity: 0; }
+        66%, 82.9% { opacity: 1; }
         83%, 100% { opacity: 0; }
       }
-      @keyframes f5 {
+      @keyframes sSuper {
         0%, 82.9% { opacity: 0; }
         83%, 100% { opacity: 1; }
       }
 
-      @keyframes t4 {
-        0%, 24.9% { opacity: 1; }
-        25%, 100% { opacity: 0; }
+      @keyframes nf1 {
+        0%, 17.9% { opacity: 1; }
+        18%, 100% { opacity: 0; }
       }
-      @keyframes t5 {
-        0%, 24.9% { opacity: 0; }
-        25%, 44.9% { opacity: 1; }
-        45%, 100% { opacity: 0; }
+      @keyframes nf2 {
+        0%, 17.9% { opacity: 0; }
+        18%, 33.9% { opacity: 1; }
+        34%, 100% { opacity: 0; }
       }
-      @keyframes t12 {
-        0%, 44.9% { opacity: 0; }
-        45%, 100% { opacity: 1; }
+      @keyframes nf3 {
+        0%, 33.9% { opacity: 0; }
+        34%, 47.9% { opacity: 1; }
+        48%, 100% { opacity: 0; }
+      }
+      @keyframes nf4 {
+        0%, 47.9% { opacity: 0; }
+        48%, 65.9% { opacity: 1; }
+        66%, 100% { opacity: 0; }
+      }
+      @keyframes nHelp {
+        0%, 47.9% { opacity: 0; }
+        48%, 65.9% { opacity: 1; }
+        66%, 100% { opacity: 0; }
       }
 
-      @keyframes helpAnim {
-        0%, 64.9% { opacity: 0; }
-        65%, 82.9% { opacity: 1; }
-        83%, 100% { opacity: 0; }
+      @keyframes t4 {
+        0%, 17.9% { opacity: 1; }
+        18%, 100% { opacity: 0; }
+      }
+      @keyframes t5 {
+        0%, 17.9% { opacity: 0; }
+        18%, 33.9% { opacity: 1; }
+        34%, 100% { opacity: 0; }
+      }
+      @keyframes t12 {
+        0%, 33.9% { opacity: 0; }
+        34%, 65.9% { opacity: 1; }
+        66%, 100% { opacity: 0; }
+      }
+      @keyframes t13 {
+        0%, 65.9% { opacity: 0; }
+        66%, 100% { opacity: 1; }
       }
     </style>
   </defs>
 
   <!-- Outer Terminal Window -->
-  <rect x="6" y="6" width="768" height="418" rx="12" fill="url(#bgGrad)" stroke="#262a3d" stroke-width="1.5"/>
+  <rect x="6" y="6" width="768" height="548" rx="12" fill="url(#bgGrad)" stroke="#292e42" stroke-width="1.5"/>
 
   <!-- Titlebar -->
-  <path d="M 6 18 A 12 12 0 0 1 18 6 L 762 6 A 12 12 0 0 1 774 18 L 774 38 L 6 38 Z" fill="#1b1f2e"/>
-  <line x1="6" y1="38" x2="774" y2="38" stroke="#262a3d" stroke-width="1"/>
+  <path d="M 6 18 A 12 12 0 0 1 18 6 L 762 6 A 12 12 0 0 1 774 18 L 774 38 L 6 38 Z" fill="#1f2335"/>
+  <line x1="6" y1="38" x2="774" y2="38" stroke="#292e42" stroke-width="1"/>
   <circle cx="26" cy="22" r="5.5" fill="#ff5f56"/>
   <circle cx="44" cy="22" r="5.5" fill="#ffbd2e"/>
   <circle cx="62" cy="22" r="5.5" fill="#27c93f"/>
 
-  <!-- Dynamic Terminal Titlebar: title / artist / percent -->
+  <!-- Dynamic Terminal Titlebar: Title / Artist / % -->
   <text x="390" y="26" text-anchor="middle" class="title t-4">Midnight Drive / Neon Pulse / 4%</text>
   <text x="390" y="26" text-anchor="middle" class="title t-5">Midnight Drive / Neon Pulse / 5%</text>
   <text x="390" y="26" text-anchor="middle" class="title t-12">Midnight Drive / Neon Pulse / 12%</text>
+  <text x="390" y="26" text-anchor="middle" class="title t-13">Midnight Drive / Neon Pulse / 13%</text>
 
-  <!-- Command Line -->
-  <text x="28" y="66" class="mono">
-    <tspan class="prompt">❯ </tspan><tspan class="cmd">plim ~/Music/late-night-tape/</tspan>
-  </text>
-
-  <!-- Inline Terminal Cover Art (Kitty / iTerm2 / Sixel) -->
-  <g clip-path="url(#coverClip)">
-    <rect x="28" y="80" width="96" height="96" fill="url(#coverSky)"/>
-    <!-- Retro Sun -->
-    <circle cx="76" cy="124" r="24" fill="url(#sunGrad)"/>
-    <rect x="48" y="128" width="56" height="2.5" fill="#6c2bd9" opacity="0.55"/>
-    <rect x="48" y="134" width="56" height="3" fill="#6c2bd9" opacity="0.7"/>
-    <rect x="48" y="141" width="56" height="3.5" fill="#4c1d95" opacity="0.85"/>
-    <!-- Horizon Grid -->
-    <rect x="28" y="144" width="96" height="32" fill="#1e1b4b"/>
-    <line x1="28" y1="150" x2="124" y2="150" stroke="#c084fc" stroke-width="0.8" opacity="0.6"/>
-    <line x1="28" y1="158" x2="124" y2="158" stroke="#c084fc" stroke-width="0.9" opacity="0.5"/>
-    <line x1="28" y1="168" x2="124" y2="168" stroke="#c084fc" stroke-width="1" opacity="0.4"/>
-    <line x1="76" y1="144" x2="40" y2="176" stroke="#38bdf8" stroke-width="0.8" opacity="0.45"/>
-    <line x1="76" y1="144" x2="76" y2="176" stroke="#38bdf8" stroke-width="0.8" opacity="0.45"/>
-    <line x1="76" y1="144" x2="112" y2="176" stroke="#38bdf8" stroke-width="0.8" opacity="0.45"/>
-    <!-- Subtle live bars badge -->
-    <rect x="110" y="158" width="2.5" height="10" rx="1" fill="#38bdf8" class="eq1"/>
-    <rect x="114.5" y="158" width="2.5" height="10" rx="1" fill="#38bdf8" class="eq2"/>
-    <rect x="119" y="158" width="2.5" height="10" rx="1" fill="#38bdf8" class="eq3"/>
+  <!-- Subtle Mode Indicator Pill -->
+  <g class="scene-normal">
+    <rect x="692" y="13" width="66" height="18" rx="9" fill="#24293d" stroke="#334155" stroke-width="1"/>
+    <text x="725" y="25.5" text-anchor="middle" class="badge-text">default</text>
   </g>
-  <rect x="28" y="80" width="96" height="96" rx="6" fill="none" stroke="#334155" stroke-width="1"/>
+  <g class="scene-min">
+    <rect x="652" y="13" width="106" height="18" rx="9" fill="#24293d" stroke="#334155" stroke-width="1"/>
+    <text x="705" y="25.5" text-anchor="middle" class="badge-text">--minimal (-q)</text>
+  </g>
+  <g class="scene-super">
+    <rect x="616" y="13" width="142" height="18" rx="9" fill="#24293d" stroke="#334155" stroke-width="1"/>
+    <text x="687" y="25.5" text-anchor="middle" class="badge-text">--super-minimal (-Q)</text>
+  </g>
 
-  <!-- mpv-style inline track metadata -->
-  <text x="142" y="96" class="mono">
-    <tspan class="muted">Playing: 01 - Midnight Drive.flac (1/8)</tspan>
-  </text>
-  <text x="142" y="116" class="mono">
-    <tspan class="dot">● </tspan><tspan class="label">Image</tspan><tspan class="muted">  'Cover (front)' (jpeg 500x500)</tspan>
-  </text>
-  <text x="142" y="136" class="mono">
-    <tspan class="dot">● </tspan><tspan class="label">Audio</tspan><tspan class="muted">  (flac 2ch 48000 Hz 1042 kbps)</tspan>
-  </text>
-  <text x="142" y="156" class="mono">
-    <tspan class="ao">AO:</tspan><tspan class="muted"> [coreaudio] 48000Hz stereo 2ch</tspan>
-  </text>
+  <!-- ================= SCENE 1: REAL DEFAULT STACKED OUTPUT ================= -->
+  <g class="scene-normal">
+    <text x="24" y="64" class="mono">
+      <tspan class="prompt">❯ </tspan><tspan class="cmd">plim ~/Music/late-night-tape/*.flac</tspan>
+    </text>
 
-  <!-- File Tags -->
-  <text x="28" y="200" class="mono label">File tags:</text>
-  <text x="44" y="219" class="mono"><tspan class="tag-key">Artist: </tspan><tspan class="tag-val">Neon Pulse</tspan></text>
-  <text x="44" y="238" class="mono"><tspan class="tag-key">Album:  </tspan><tspan class="tag-val">Late Night Tape</tspan></text>
-  <text x="44" y="257" class="mono"><tspan class="tag-key">Title:  </tspan><tspan class="tag-val">Midnight Drive</tspan></text>
-  <text x="340" y="219" class="mono"><tspan class="tag-key">Track: </tspan><tspan class="tag-val">1</tspan></text>
-  <text x="340" y="238" class="mono"><tspan class="tag-key">Date:  </tspan><tspan class="tag-val">2026</tspan></text>
-  <text x="340" y="257" class="mono"><tspan class="tag-key">Genre: </tspan><tspan class="tag-val">Electronic</tspan></text>
+    <!-- Inline Cover Art (above track info, flush-left — matching real Ghostty/Kitty/iTerm2 output) -->
+    <g clip-path="url(#coverClip)">
+      <rect x="24" y="76" width="112" height="112" fill="url(#coverSky)"/>
+      <circle cx="80" cy="126" r="28" fill="url(#sunGrad)"/>
+      <rect x="46" y="131" width="68" height="3" fill="#6c2bd9" opacity="0.55"/>
+      <rect x="46" y="138" width="68" height="3.5" fill="#6c2bd9" opacity="0.7"/>
+      <rect x="46" y="146" width="68" height="4" fill="#4c1d95" opacity="0.85"/>
+      <rect x="24" y="150" width="112" height="38" fill="#1e1b4b"/>
+      <line x1="24" y1="158" x2="136" y2="158" stroke="#c084fc" stroke-width="0.9" opacity="0.6"/>
+      <line x1="24" y1="168" x2="136" y2="168" stroke="#c084fc" stroke-width="1" opacity="0.5"/>
+      <line x1="24" y1="179" x2="136" y2="179" stroke="#c084fc" stroke-width="1" opacity="0.4"/>
+      <line x1="80" y1="150" x2="36" y2="188" stroke="#38bdf8" stroke-width="0.9" opacity="0.45"/>
+      <line x1="80" y1="150" x2="80" y2="188" stroke="#38bdf8" stroke-width="0.9" opacity="0.45"/>
+      <line x1="80" y1="150" x2="124" y2="188" stroke="#38bdf8" stroke-width="0.9" opacity="0.45"/>
+    </g>
+    <rect x="24" y="76" width="112" height="112" rx="4" fill="none" stroke="#334155" stroke-width="1"/>
 
-  <!-- In-place Status Line (animated keyframes) -->
-  <text x="28" y="286" class="mono status frame-1">A: 00:00:11 / 00:04:32 (4%)</text>
-  <text x="28" y="286" class="mono frame-2">
-    <tspan class="status">A: 00:00:14 / 00:04:32 (5%)</tspan><tspan class="osd">  Volume: 85%</tspan>
-  </text>
-  <text x="28" y="286" class="mono frame-3">
-    <tspan class="paused">(Paused) </tspan><tspan class="status">A: 00:00:33 / 00:04:32 (12%)</tspan>
-  </text>
-  <text x="28" y="286" class="mono status frame-4">A: 00:00:34 / 00:04:32 (12%)</text>
-  <text x="28" y="286" class="mono status frame-5">A: 00:00:36 / 00:04:32 (13%)</text>
+    <!-- Stylized Italic Title Line -->
+    <text x="24" y="210" class="mono">
+      <tspan class="cyan">♪</tspan><tspan class="text">  </tspan><tspan class="bold-italic">Midnight Drive</tspan><tspan class="dim"> — </tspan><tspan class="italic">Neon Pulse</tspan><tspan class="dim"> (1/8)</tspan>
+    </text>
 
-  <!-- Dismissable Inline ? Help Overlay (appears briefly without alternate screen) -->
-  <g class="help-box">
-    <text x="28" y="310" class="mono help-border">─────────────────────────────────────────────────────────</text>
-    <text x="28" y="328" class="mono"><tspan class="help-key">  Space / p</tspan><tspan class="help-desc">   Pause / resume     </tspan><tspan class="help-key">← / →</tspan><tspan class="help-desc">     Seek -5s/+5s</tspan></text>
-    <text x="28" y="346" class="mono"><tspan class="help-key">  ↓ / ↑</tspan><tspan class="help-desc">       Seek -60s/+60s     </tspan><tspan class="help-key">9 / 0</tspan><tspan class="help-desc">     Volume - / +</tspan></text>
-    <text x="28" y="364" class="mono"><tspan class="help-key">  - / +</tspan><tspan class="help-desc">       Volume - / +       </tspan><tspan class="help-key">m</tspan><tspan class="help-desc">         Toggle mute</tspan></text>
-    <text x="28" y="382" class="mono"><tspan class="help-key">  &lt; / &gt;</tspan><tspan class="help-desc">       Prev / Next        </tspan><tspan class="help-key">Ctrl+Z</tspan><tspan class="help-desc">    Suspend (bg)</tspan></text>
-    <text x="28" y="400" class="mono help-border">──────────────── Press ? or Esc to dismiss ──────────────</text>
+    <!-- Stream Info -->
+    <text x="24" y="229" class="mono">
+      <tspan class="cyan">●</tspan><tspan class="bold"> Image</tspan><tspan class="dim">  'Cover (front)' (jpeg 500x500)</tspan>
+    </text>
+    <text x="24" y="248" class="mono">
+      <tspan class="cyan">●</tspan><tspan class="bold"> Audio</tspan><tspan class="dim">  (flac 2ch 48000 Hz 1042 kbps)</tspan>
+    </text>
+
+    <!-- Single-Column Full-Width File Tags -->
+    <text x="24" y="267" class="mono bold">File tags:</text>
+    <text x="40" y="286" class="mono"><tspan class="cyan">Artist: </tspan><tspan class="text">Neon Pulse</tspan></text>
+    <text x="40" y="305" class="mono"><tspan class="cyan">Album: </tspan><tspan class="text">Late Night Tape (Deluxe Edition)</tspan></text>
+    <text x="40" y="324" class="mono"><tspan class="cyan">Title: </tspan><tspan class="text">Midnight Drive</tspan></text>
+    <text x="40" y="343" class="mono"><tspan class="cyan">Track: </tspan><tspan class="text">1</tspan></text>
+    <text x="40" y="362" class="mono"><tspan class="cyan">Date: </tspan><tspan class="text">2026</tspan></text>
+    <text x="40" y="381" class="mono"><tspan class="cyan">Genre: </tspan><tspan class="text">Electronic</tspan></text>
+
+    <!-- AO Line below File Tags -->
+    <text x="24" y="400" class="mono">
+      <tspan class="magenta">AO:</tspan><tspan class="dim"> [coreaudio] 48000Hz stereo 2ch</tspan>
+    </text>
+
+    <!-- In-Place Status Line -->
+    <text x="24" y="421" class="mono n-f1">
+      <tspan class="bold">A:</tspan><tspan class="text"> 00:00:11 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(4%)</tspan>
+    </text>
+    <text x="24" y="421" class="mono n-f2">
+      <tspan class="bold">A:</tspan><tspan class="text"> 00:00:14 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(5%)</tspan><tspan class="yellow">  Volume: 85%</tspan>
+    </text>
+    <text x="24" y="421" class="mono n-f3">
+      <tspan class="paused">(Paused) </tspan><tspan class="bold">A:</tspan><tspan class="text"> 00:00:33 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(12%)</tspan>
+    </text>
+    <text x="24" y="421" class="mono n-f4">
+      <tspan class="bold">A:</tspan><tspan class="text"> 00:00:34 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(12%)</tspan>
+    </text>
+
+    <!-- Dismissable ? Inline Help Overlay -->
+    <g class="n-help">
+      <text x="24" y="442" class="mono dim">─────────────────────────────────────────────────────────</text>
+      <text x="24" y="460" class="mono"><tspan class="cyan">  Space / p</tspan><tspan class="text">   Pause / resume     </tspan><tspan class="cyan">← / →</tspan><tspan class="text">     Seek -5s/+5s</tspan></text>
+      <text x="24" y="478" class="mono"><tspan class="cyan">  ↓ / ↑</tspan><tspan class="text">       Seek -60s/+60s     </tspan><tspan class="cyan">9 / 0</tspan><tspan class="text">     Volume - / +</tspan></text>
+      <text x="24" y="496" class="mono"><tspan class="cyan">  - / +</tspan><tspan class="text">       Volume - / +       </tspan><tspan class="cyan">m</tspan><tspan class="text">         Toggle mute</tspan></text>
+      <text x="24" y="514" class="mono"><tspan class="cyan">  &lt; / &gt;</tspan><tspan class="text">       Prev / Next        </tspan><tspan class="cyan">Ctrl+Z</tspan><tspan class="text">    Suspend (bg)</tspan></text>
+      <text x="24" y="532" class="mono dim">──────────────── Press ? or Esc to dismiss ──────────────</text>
+    </g>
+  </g>
+
+  <!-- SCENE 2: MINIMAL MODE (-q) -->
+  <g class="scene-min">
+    <text x="24" y="64" class="mono">
+      <tspan class="prompt">❯ </tspan><tspan class="cmd">plim -q ~/Music/late-night-tape/*.flac</tspan>
+    </text>
+    <text x="24" y="88" class="mono">
+      <tspan class="cyan">♪</tspan><tspan class="text">  </tspan><tspan class="bold-italic">Midnight Drive</tspan><tspan class="dim"> — </tspan><tspan class="italic">Neon Pulse</tspan><tspan class="dim"> (1/8)</tspan>
+    </text>
+    <text x="24" y="109" class="mono">
+      <tspan class="bold">A:</tspan><tspan class="text"> 00:00:35 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(13%)</tspan>
+    </text>
+  </g>
+
+  <!-- SCENE 3: SUPER-MINIMAL SINGLE-LINE (-Q) -->
+  <g class="scene-super">
+    <text x="24" y="64" class="mono">
+      <tspan class="prompt">❯ </tspan><tspan class="cmd">plim -Q ~/Music/late-night-tape/*.flac</tspan>
+    </text>
+    <text x="24" y="88" class="mono">
+      <tspan class="cyan">▶</tspan><tspan class="text"> </tspan><tspan class="italic">Neon Pulse - Midnight Drive</tspan><tspan class="dim"> [1/8]</tspan><tspan class="text">  00:00:36 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(13%)</tspan>
+    </text>
   </g>
 </svg>

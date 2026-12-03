@@ -747,8 +747,14 @@ impl StatusLine {
     }
 
     /// Toggle inline keyboard-controls overlay below the status line without entering alternate screen.
+    /// On non-ANSI (`TERM=dumb`) terminals, prints the help block inline between plain ASCII dividers
+    /// (with zero ESC bytes) and resumes the live status line right underneath.
     pub fn toggle_help(&mut self) {
-        if !stdout_supports_ansi() || !is_foreground_tty() {
+        if !is_foreground_tty() {
+            return;
+        }
+        if !stdout_supports_ansi() {
+            self.print_plain_help();
             return;
         }
         if self.help_visible {
@@ -756,6 +762,17 @@ impl StatusLine {
         } else {
             self.show_help();
         }
+    }
+
+    fn print_plain_help(&mut self) {
+        self.finish(true);
+        let mut out = io::stdout().lock();
+        let _ = write!(out, "----------------------------------------\r\n");
+        for (k1, d1, k2, d2) in HELP_ROWS {
+            let _ = write!(out, "  {k1:<9}   {d1:<16}   {k2:<7}   {d2}\r\n");
+        }
+        let _ = write!(out, "----------------------------------------\r\n");
+        let _ = out.flush();
     }
 
     fn show_help(&mut self) {

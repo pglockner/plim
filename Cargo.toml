@@ -2,7 +2,7 @@
 name = "plim"
 version = "0.2.0"
 edition = "2024"
-description = "A minimal, single-purpose command-line audio player"
+description = "Play Local Inline Music — a minimal, single-purpose command-line audio player"
 license = "MIT"
 repository = "https://github.com/pglockner/plim"
 readme = "README.md"

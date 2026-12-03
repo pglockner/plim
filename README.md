@@ -2,7 +2,7 @@
 
 # plim
 
-**A minimal, single-purpose command-line audio player in pure Rust.**
+**P**lay **L**ocal **I**nline **M**usic — a minimal, single-purpose command-line audio player in pure Rust.  
 Play local audio like `mpv` — with no FFmpeg, no TUI, and no background daemon.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)

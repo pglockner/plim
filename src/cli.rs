@@ -124,7 +124,7 @@ pub enum CtlAction {
 #[command(
     name = "plim",
     version,
-    about = "A minimal, single-purpose command-line audio player"
+    about = "Play Local Inline Music — a minimal, single-purpose command-line audio player"
 )]
 pub struct Args {
     #[command(subcommand)]

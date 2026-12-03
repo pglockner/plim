@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 /// Supported audio file extensions when scanning directories or globs.
 const AUDIO_EXTENSIONS: &[&str] = &[
@@ -32,6 +32,94 @@ pub enum OutputVerbosity {
     SuperMinimal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SeekSpec {
+    Delta(f64),
+    Absolute(f64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeSpec {
+    Delta(i32),
+    Set(u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MuteArg {
+    On,
+    Off,
+    Toggle,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum TopCommand {
+    /// Control a running plim instance via local IPC
+    Ctl(CtlArgs),
+}
+
+#[derive(Debug, Clone, Parser)]
+pub struct CtlArgs {
+    /// Target a specific running plim PID (defaults to most recent instance)
+    #[arg(long, global = true)]
+    pub pid: Option<u32>,
+
+    /// Target an explicit Unix socket path
+    #[arg(long, global = true, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub action: CtlAction,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum CtlAction {
+    /// List active local plim instances
+    List,
+    /// Print current playback status as JSON
+    Status,
+    /// Pause playback
+    Pause,
+    /// Resume playback
+    Resume,
+    /// Toggle pause/resume
+    Toggle,
+    /// Stop playback and exit the target instance
+    Stop,
+    /// Seek relative (+15, -15, +1:00) or absolute (90, 1:30)
+    Seek {
+        #[arg(allow_hyphen_values = true, value_parser = parse_seek_spec)]
+        target: SeekSpec,
+    },
+    /// Set (0-150) or adjust (+10, -10) playback volume
+    Volume {
+        #[arg(allow_hyphen_values = true, value_parser = parse_volume_spec)]
+        value: VolumeSpec,
+    },
+    /// Mute, unmute, or toggle mute
+    Mute {
+        #[arg(value_enum, default_value_t = MuteArg::Toggle)]
+        mode: MuteArg,
+    },
+    /// Skip to the next track
+    Next,
+    /// Go to the previous track
+    Prev,
+    /// Jump to a 0-based track index in the queue
+    Jump { index: usize },
+    /// Print the active playback queue as JSON
+    Queue,
+    /// Append local audio files, globs, or directories to the active queue
+    Append {
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
+    },
+    /// Replace the active queue with new local audio files/dirs and start playing immediately
+    Load {
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
+    },
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "plim",
@@ -39,8 +127,11 @@ pub enum OutputVerbosity {
     about = "A minimal, single-purpose command-line audio player"
 )]
 pub struct Args {
+    #[command(subcommand)]
+    pub command: Option<TopCommand>,
+
     /// Audio files, globs, or directories to play
-    #[arg(required = true, value_name = "INPUT")]
+    #[arg(value_name = "INPUT")]
     pub inputs: Vec<String>,
 
     /// Cover art display mode
@@ -74,6 +165,18 @@ pub struct Args {
     /// Super-minimal single-line output updated in place
     #[arg(long, short = 'Q', visible_alias = "single-line")]
     pub super_minimal: bool,
+
+    /// Bind an explicit local IPC Unix socket path (defaults to per-PID user-private socket)
+    #[arg(long, value_name = "PATH", conflicts_with = "no_ipc")]
+    pub ipc: Option<PathBuf>,
+
+    /// Disable the local IPC control socket
+    #[arg(long)]
+    pub no_ipc: bool,
+
+    /// Accept newline-delimited JSON control commands on stdin and emit JSON responses on stdout
+    #[arg(long)]
+    pub stdio_ipc: bool,
 }
 
 impl Args {
@@ -157,6 +260,51 @@ pub fn parse_start_time(raw: &str) -> Result<f64, String> {
     }
 
     Ok(secs)
+}
+
+/// Parse a relative (`+15`, `-15`, `+1:00`, `-0:30`) or absolute (`90`, `1:30`) seek argument.
+pub fn parse_seek_spec(raw: &str) -> Result<SeekSpec, String> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('+') {
+        let secs = parse_start_time(rest)?;
+        Ok(SeekSpec::Delta(secs))
+    } else if let Some(rest) = s.strip_prefix('-') {
+        let secs = parse_start_time(rest)?;
+        Ok(SeekSpec::Delta(-secs))
+    } else {
+        let secs = parse_start_time(s)?;
+        Ok(SeekSpec::Absolute(secs))
+    }
+}
+
+/// Parse an absolute (`0..=150`) or relative (`+10`, `-10`) volume argument.
+pub fn parse_volume_spec(raw: &str) -> Result<VolumeSpec, String> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('+') {
+        let delta: i32 = rest
+            .parse()
+            .map_err(|_| format!("invalid relative volume '{raw}'"))?;
+        if delta < 0 || delta > 150 {
+            return Err(format!("volume delta out of range in '{raw}'"));
+        }
+        Ok(VolumeSpec::Delta(delta))
+    } else if let Some(rest) = s.strip_prefix('-') {
+        let mag: i32 = rest
+            .parse()
+            .map_err(|_| format!("invalid relative volume '{raw}'"))?;
+        if mag < 0 || mag > 150 {
+            return Err(format!("volume delta out of range in '{raw}'"));
+        }
+        Ok(VolumeSpec::Delta(-mag))
+    } else {
+        let val: u16 = s
+            .parse()
+            .map_err(|_| format!("invalid volume '{raw}': expected 0-150 or ±delta"))?;
+        if val > 150 {
+            return Err(format!("volume '{val}' exceeds maximum 150"));
+        }
+        Ok(VolumeSpec::Set(val))
+    }
 }
 
 /// Returns true if a path has a recognized audio file extension.
@@ -363,8 +511,39 @@ impl Playlist {
         self.index
     }
 
+    pub fn is_looping(&self) -> bool {
+        self.loop_playlist
+    }
+
+    pub fn tracks(&self) -> &[PathBuf] {
+        &self.tracks
+    }
+
     pub fn current(&self) -> Option<&Path> {
         self.tracks.get(self.index).map(PathBuf::as_path)
+    }
+
+    /// Jump directly to a 0-based track index.
+    pub fn jump(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.tracks.len() {
+            return Err(format!(
+                "track index {index} out of range (queue length is {})",
+                self.tracks.len()
+            ));
+        }
+        self.index = index;
+        Ok(())
+    }
+
+    /// Append tracks to the end of the active queue.
+    pub fn append(&mut self, new_tracks: Vec<PathBuf>) {
+        self.tracks.extend(new_tracks);
+    }
+
+    /// Replace the active queue and reset index to 0.
+    pub fn replace(&mut self, new_tracks: Vec<PathBuf>) {
+        self.tracks = new_tracks;
+        self.index = 0;
     }
 
     /// Advance to the next track. Returns `true` if a track is selected, `false` if playback ended.
@@ -566,5 +745,61 @@ mod tests {
         assert_eq!(names, vec!["1.mp3", "2.flac", "10.flac"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_ctl_subcommands() {
+        let status = Args::try_parse_from(["plim", "ctl", "status"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Some(TopCommand::Ctl(CtlArgs {
+                action: CtlAction::Status,
+                ..
+            }))
+        ));
+
+        let seek_neg = Args::try_parse_from(["plim", "ctl", "--pid", "4242", "seek", "-15"]).unwrap();
+        match seek_neg.command {
+            Some(TopCommand::Ctl(ctl)) => {
+                assert_eq!(ctl.pid, Some(4242));
+                assert!(matches!(ctl.action, CtlAction::Seek { target: SeekSpec::Delta(d) } if (d + 15.0).abs() < 1e-6));
+            }
+            _ => panic!("expected ctl seek"),
+        }
+
+        let vol_rel = Args::try_parse_from(["plim", "ctl", "volume", "-10"]).unwrap();
+        assert!(matches!(
+            vol_rel.command,
+            Some(TopCommand::Ctl(CtlArgs {
+                action: CtlAction::Volume {
+                    value: VolumeSpec::Delta(-10)
+                },
+                ..
+            }))
+        ));
+
+        let load = Args::try_parse_from(["plim", "ctl", "load", "a.flac", "b.mp3"]).unwrap();
+        assert!(matches!(
+            load.command,
+            Some(TopCommand::Ctl(CtlArgs {
+                action: CtlAction::Load { .. },
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn playlist_mutation_append_jump_replace() {
+        let mut pl = Playlist::new(vec![PathBuf::from("a.mp3")], false, false);
+        pl.append(vec![PathBuf::from("b.mp3"), PathBuf::from("c.mp3")]);
+        assert_eq!(pl.len(), 3);
+        pl.jump(2).unwrap();
+        assert_eq!(pl.current(), Some(Path::new("c.mp3")));
+        assert!(pl.jump(3).is_err());
+
+        pl.replace(vec![PathBuf::from("new.flac")]);
+        assert_eq!(pl.len(), 1);
+        assert_eq!(pl.index(), 0);
+        assert_eq!(pl.current(), Some(Path::new("new.flac")));
     }
 }

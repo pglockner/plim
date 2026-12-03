@@ -89,6 +89,9 @@ Directories are scanned recursively and played in natural order (`2 - Track.flac
 | `--loop` | Loop playback at the end of the queue |
 | `--volume <0-150>` | Initial playback volume percentage (default: `100`) |
 | `--start <seconds\|MM:SS\|HH:MM:SS>` | Start playback at a given timestamp |
+| `--ipc <PATH>` | Bind an explicit local Unix socket path for JSON IPC |
+| `--no-ipc` | Disable the default per-PID local IPC socket |
+| `--stdio-ipc` | Read JSON-lines commands on stdin and write JSON responses on stdout |
 
 ## Keyboard Controls
 
@@ -101,8 +104,8 @@ Works identically whether your terminal or the `--cover=window` cover window has
 | `↓` / `↑` | Seek `-60s` / `+60s` |
 | `9` / `0` or `-` / `+` | Volume down / up (`0–150%`) |
 | `m` | Toggle mute |
-| `<` | Previous track |
-| `>` / `Enter` | Next track |
+| `<` / `,` | Previous track |
+| `>` / `.` / `Enter` | Next track |
 | `?` | Toggle dismissable inline keybindings help without interrupting playback |
 | `Ctrl+Z` | Suspend cleanly (`bg` continues playing in background; `fg` re-attaches controls) |
 | `q` / `Esc` / `Ctrl+C` | Quit cleanly (`Esc` dismisses `?` help first if open) |
@@ -116,6 +119,48 @@ Decoded in 100% pure Rust (with automatic FFT resampling when the track sample r
 - **Codecs:** MP3 (MP1/MP2/MP3), FLAC, Vorbis, Opus, AAC, ALAC, PCM, ADPCM
 - **Containers:** MP3, FLAC, Ogg/Opus, MP4/M4A, WAV, AIFF, Matroska/WebM (MKV/MKA/WebM), CAF
 - **Metadata & Artwork:** ID3v1/v2, Vorbis Comments, APE, MP4 atoms, embedded `Visual` frames, and directory fallback (`cover.*` / `folder.*`)
+
+## Control API (`plim ctl`, JSON IPC & `--stdio-ipc`)
+
+`plim` can be controlled cleanly from shell scripts, UI wrappers, or AI agent sessions—still with **no background daemon** (the socket lives only while `plim` is running and is unlinked automatically on exit).
+
+### CLI Control (`plim ctl`)
+
+On macOS and Linux, every `plim` instance listens on a user-private per-PID Unix socket (`0700` dir / `0600` socket under `$XDG_RUNTIME_DIR/plim/` or `$TMPDIR/plim/`). Multiple concurrent instances never collide, stale sockets are pruned automatically, and `--no-ipc` disables IPC completely.
+
+```bash
+plim album/ &                 # start playing in the background
+plim ctl list                 # list all active local plim instances (JSON)
+plim ctl status               # inspect track, position, volume, audio device & ssh_session
+plim ctl pause                # pause playback (also: resume, toggle, stop)
+plim ctl seek +30             # relative (+30, -15, +1:00) or absolute (90, 1:30)
+plim ctl volume 80            # set (0-150) or adjust (+10, -10)
+plim ctl mute                 # toggle mute (or: mute on / mute off)
+plim ctl next                 # next track (also: prev, jump <index>)
+plim ctl queue                # list current queue as JSON
+plim ctl append bonus.flac    # append local files/dirs to the live queue
+plim ctl load other_album/    # replace the queue and start playing immediately
+```
+
+Use `--pid <PID>` or `--socket <PATH>` to target a specific instance when multiple `plim` processes are running.
+
+### Embedded Child-Process Mode (`--stdio-ipc`)
+
+For parent applications or MCP servers on **macOS, Linux, or Windows**, launch `plim --stdio-ipc <INPUT>` to send newline-delimited JSON commands on `stdin` and read JSON responses on `stdout` without touching socket files:
+
+```json
+{"cmd": "status"}
+{"cmd": "seek", "delta": 15}
+{"cmd": "volume", "set": 80}
+{"cmd": "append", "paths": ["/path/to/track.flac"]}
+{"cmd": "load", "paths": ["/path/to/album/"]}
+{"cmd": "stop"}
+```
+
+### Security & Remote-Playback Awareness
+
+- **Strictly local-only:** Never binds a TCP port. Unix sockets are created `0600` inside a verified `0700` user-owned directory (symlinks rejected), request lines are capped at 64 KiB, concurrent clients are capped at 16, and `append`/`load` accept local filesystem paths only (no URLs).
+- **Remote-host visibility:** `status` always includes `pid`, `hostname`, `audio_backend`, `audio_device`, and `ssh_session` so wrappers and AI agents know which machine and output device will actually play audio. If intentional remote control is desired, forward the Unix socket over SSH (`ssh -L`).
 
 ## License
 

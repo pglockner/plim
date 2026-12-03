@@ -10,6 +10,7 @@ use rubato::{Fft, FixedSync, Indexing, Resampler};
 #[derive(Debug, Clone)]
 pub struct OutputInfo {
     pub host_name: String,
+    pub device_name: String,
     pub sample_rate: u32,
     pub channels: usize,
 }
@@ -66,6 +67,10 @@ impl PlaybackState {
         !prev
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
     pub fn is_muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
     }
@@ -81,6 +86,12 @@ impl PlaybackState {
 
     pub fn volume(&self) -> u16 {
         self.volume_pct.load(Ordering::Relaxed)
+    }
+
+    pub fn set_volume(&self, vol: u16) -> u16 {
+        let clamped = vol.min(150);
+        self.volume_pct.store(clamped, Ordering::Release);
+        clamped
     }
 
     pub fn adjust_volume(&self, delta: i32) -> u16 {
@@ -158,6 +169,10 @@ impl AudioOutput {
         let device = host
             .default_output_device()
             .ok_or_else(|| "no default audio output device available".to_string())?;
+        let device_name = device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "default".to_string());
 
         // Try to match the track's native sample rate if supported by the output device to avoid
         // resampling; otherwise fall back to the device's default output configuration.
@@ -206,6 +221,7 @@ impl AudioOutput {
 
         let info = OutputInfo {
             host_name,
+            device_name,
             sample_rate: out_rate,
             channels: out_channels,
         };

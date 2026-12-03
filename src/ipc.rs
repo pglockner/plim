@@ -1,0 +1,1151 @@
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::audio::PlaybackState;
+use crate::cli::{CtlAction, CtlArgs, MuteArg, SeekSpec, VolumeSpec};
+
+const MAX_JSON_LINE_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
+const MAX_CONCURRENT_CLIENTS: usize = 16;
+#[cfg(unix)]
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(1500);
+#[cfg(unix)]
+const SERVER_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const MAX_UNIX_SOCKET_PATH_LEN: usize = 95;
+
+/// Track active socket path globally so our panic hook can unlink it on abnormal exit.
+static ACTIVE_SOCKET_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Remove any registered IPC socket file (safe to invoke from panic hook or shutdown).
+pub fn cleanup_registered_socket() {
+    if let Ok(mut guard) = ACTIVE_SOCKET_PATH.lock()
+        && let Some(path) = guard.take()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Newline-delimited JSON request accepted by both Unix socket IPC and `--stdio-ipc`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcRequest {
+    Status,
+    Pause,
+    Resume,
+    Toggle,
+    #[serde(alias = "quit")]
+    Stop,
+    Seek {
+        #[serde(default)]
+        delta: Option<f64>,
+        #[serde(default)]
+        position: Option<f64>,
+    },
+    Volume {
+        #[serde(default)]
+        set: Option<u16>,
+        #[serde(default)]
+        delta: Option<i32>,
+    },
+    Mute {
+        #[serde(default)]
+        set: Option<bool>,
+    },
+    Next,
+    Prev,
+    Jump {
+        index: usize,
+    },
+    Queue,
+    Append {
+        paths: Vec<String>,
+    },
+    Load {
+        paths: Vec<String>,
+    },
+}
+
+/// Structured status snapshot including remote-playback awareness fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub pid: u32,
+    pub hostname: String,
+    pub ssh_session: bool,
+    pub audio_backend: String,
+    pub audio_device: String,
+    pub path: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub position_secs: f64,
+    pub duration_secs: Option<f64>,
+    pub percent: Option<u32>,
+    pub paused: bool,
+    pub muted: bool,
+    pub volume: u16,
+    pub track_index: usize,
+    pub track_count: usize,
+    pub loop_playback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub index: usize,
+    pub path: String,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<StatusSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Vec<QueueEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_count: Option<usize>,
+}
+
+impl IpcResponse {
+    pub fn ok_status(status: StatusSnapshot) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            message: None,
+            status: Some(status),
+            queue: None,
+            track_index: None,
+            track_count: None,
+        }
+    }
+
+    pub fn ok_message(msg: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            message: Some(msg.into()),
+            status: None,
+            queue: None,
+            track_index: None,
+            track_count: None,
+        }
+    }
+
+    pub fn ok_queue(queue: Vec<QueueEntry>, track_index: usize, track_count: usize) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            message: None,
+            status: None,
+            queue: Some(queue),
+            track_index: Some(track_index),
+            track_count: Some(track_count),
+        }
+    }
+
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(msg.into()),
+            message: None,
+            status: None,
+            queue: None,
+            track_index: None,
+            track_count: None,
+        }
+    }
+}
+
+/// Mutating control message forwarded from an IPC client into the player loop.
+#[derive(Debug)]
+pub enum IpcAction {
+    Pause,
+    Resume,
+    TogglePause,
+    Stop,
+    SeekDelta(f64),
+    SeekAbsolute(f64),
+    SetVolume(u16),
+    VolumeDelta(i32),
+    SetMute(Option<bool>),
+    NextTrack,
+    PrevTrack,
+    Jump(usize),
+    Append(Vec<PathBuf>),
+    Load(Vec<PathBuf>),
+}
+
+/// Envelope pairing an `IpcAction` with a one-shot reply channel so IPC callers get immediate feedback.
+#[derive(Debug)]
+pub struct IpcEnvelope {
+    pub action: IpcAction,
+    pub reply: SyncSender<IpcResponse>,
+}
+
+/// Live shared state read directly by IPC handlers for lock-free/low-latency `status` & `queue`.
+pub struct SharedPlayerState {
+    pub pid: u32,
+    pub hostname: String,
+    pub ssh_session: bool,
+    pub audio_backend: String,
+    pub audio_device: String,
+    pub path: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub track_index: usize,
+    pub track_count: usize,
+    pub loop_playback: bool,
+    pub queue_paths: Vec<PathBuf>,
+    pub playback: Option<Arc<PlaybackState>>,
+    pub fallback_volume: u16,
+    pub fallback_muted: bool,
+}
+
+impl SharedPlayerState {
+    pub fn new(initial_volume: u16, loop_playback: bool, queue_paths: Vec<PathBuf>) -> Self {
+        let track_count = queue_paths.len();
+        Self {
+            pid: std::process::id(),
+            hostname: detect_hostname(),
+            ssh_session: is_ssh_session(),
+            audio_backend: String::new(),
+            audio_device: String::new(),
+            path: String::new(),
+            title: None,
+            artist: None,
+            album: None,
+            duration_secs: None,
+            track_index: 0,
+            track_count,
+            loop_playback,
+            queue_paths,
+            playback: None,
+            fallback_volume: initial_volume,
+            fallback_muted: false,
+        }
+    }
+
+    pub fn snapshot(&self) -> StatusSnapshot {
+        let (pos, paused, muted, volume) = match &self.playback {
+            Some(pb) => (
+                pb.position_secs(),
+                pb.is_paused(),
+                pb.is_muted(),
+                pb.volume(),
+            ),
+            None => (0.0, false, self.fallback_muted, self.fallback_volume),
+        };
+
+        let clamped_pos = match self.duration_secs {
+            Some(dur) => pos.clamp(0.0, dur.max(0.0)),
+            None => pos.max(0.0),
+        };
+
+        let percent = self.duration_secs.filter(|&d| d > 0.0).map(|dur| {
+            ((clamped_pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32
+        });
+
+        StatusSnapshot {
+            pid: self.pid,
+            hostname: self.hostname.clone(),
+            ssh_session: self.ssh_session,
+            audio_backend: self.audio_backend.clone(),
+            audio_device: self.audio_device.clone(),
+            path: self.path.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            position_secs: (clamped_pos * 1000.0).round() / 1000.0,
+            duration_secs: self.duration_secs.map(|d| (d * 1000.0).round() / 1000.0),
+            percent,
+            paused,
+            muted,
+            volume,
+            track_index: self.track_index,
+            track_count: self.track_count,
+            loop_playback: self.loop_playback,
+        }
+    }
+
+    pub fn queue_entries(&self) -> Vec<QueueEntry> {
+        self.queue_paths
+            .iter()
+            .enumerate()
+            .map(|(index, p)| QueueEntry {
+                index,
+                path: p.to_string_lossy().into_owned(),
+                current: index == self.track_index,
+            })
+            .collect()
+    }
+}
+
+pub fn is_ssh_session() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some()
+        || std::env::var_os("SSH_TTY").is_some()
+}
+
+pub fn detect_hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: gethostname writes at most buf.len() bytes into the provided buffer.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(s) = std::str::from_utf8(&buf[..end])
+                && !s.is_empty()
+            {
+                return s.to_string();
+            }
+        }
+    }
+
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "localhost".to_string())
+}
+
+/// Validate local-only paths received over IPC before resolving them.
+pub fn validate_local_paths(raw_paths: &[String]) -> Result<Vec<PathBuf>, String> {
+    if raw_paths.is_empty() {
+        return Err("paths list cannot be empty".to_string());
+    }
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty path is not allowed".to_string());
+        }
+        if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+            return Err("path contains invalid control characters".to_string());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("://") {
+            return Err(format!(
+                "remote URLs are not supported; local paths only: '{raw}'"
+            ));
+        }
+    }
+    crate::cli::resolve_inputs(raw_paths)
+}
+
+/// Parse and dispatch one JSON request line against shared state and the player action channel.
+pub fn handle_json_line(
+    line: &str,
+    shared: &Arc<RwLock<SharedPlayerState>>,
+    action_tx: &Sender<IpcEnvelope>,
+) -> IpcResponse {
+    let req: IpcRequest = match serde_json::from_str(line.trim()) {
+        Ok(r) => r,
+        Err(e) => return IpcResponse::err(format!("invalid JSON request: {e}")),
+    };
+    dispatch_request(req, shared, action_tx)
+}
+
+fn dispatch_request(
+    req: IpcRequest,
+    shared: &Arc<RwLock<SharedPlayerState>>,
+    action_tx: &Sender<IpcEnvelope>,
+) -> IpcResponse {
+    match req {
+        IpcRequest::Status => match shared.read() {
+            Ok(guard) => IpcResponse::ok_status(guard.snapshot()),
+            Err(_) => IpcResponse::err("player state unavailable"),
+        },
+        IpcRequest::Queue => match shared.read() {
+            Ok(guard) => IpcResponse::ok_queue(
+                guard.queue_entries(),
+                guard.track_index,
+                guard.track_count,
+            ),
+            Err(_) => IpcResponse::err("player state unavailable"),
+        },
+        IpcRequest::Pause => send_action(action_tx, IpcAction::Pause),
+        IpcRequest::Resume => send_action(action_tx, IpcAction::Resume),
+        IpcRequest::Toggle => send_action(action_tx, IpcAction::TogglePause),
+        IpcRequest::Stop => send_action(action_tx, IpcAction::Stop),
+        IpcRequest::Seek { delta, position } => match (delta, position) {
+            (Some(d), None) if d.is_finite() => send_action(action_tx, IpcAction::SeekDelta(d)),
+            (None, Some(p)) if p.is_finite() && p >= 0.0 => {
+                send_action(action_tx, IpcAction::SeekAbsolute(p))
+            }
+            _ => IpcResponse::err("seek requires exactly one finite 'delta' or non-negative 'position'"),
+        },
+        IpcRequest::Volume { set, delta } => match (set, delta) {
+            (Some(v), None) if v <= 150 => send_action(action_tx, IpcAction::SetVolume(v)),
+            (Some(v), None) => IpcResponse::err(format!("volume {v} out of range (0-150)")),
+            (None, Some(d)) if (-150..=150).contains(&d) => {
+                send_action(action_tx, IpcAction::VolumeDelta(d))
+            }
+            _ => IpcResponse::err("volume requires exactly one of 'set' (0-150) or 'delta'"),
+        },
+        IpcRequest::Mute { set } => send_action(action_tx, IpcAction::SetMute(set)),
+        IpcRequest::Next => send_action(action_tx, IpcAction::NextTrack),
+        IpcRequest::Prev => send_action(action_tx, IpcAction::PrevTrack),
+        IpcRequest::Jump { index } => send_action(action_tx, IpcAction::Jump(index)),
+        IpcRequest::Append { paths } => match validate_local_paths(&paths) {
+            Ok(resolved) => send_action(action_tx, IpcAction::Append(resolved)),
+            Err(e) => IpcResponse::err(e),
+        },
+        IpcRequest::Load { paths } => match validate_local_paths(&paths) {
+            Ok(resolved) => send_action(action_tx, IpcAction::Load(resolved)),
+            Err(e) => IpcResponse::err(e),
+        },
+    }
+}
+
+fn send_action(action_tx: &Sender<IpcEnvelope>, action: IpcAction) -> IpcResponse {
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<IpcResponse>(1);
+    if action_tx
+        .send(IpcEnvelope {
+            action,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return IpcResponse::err("player is shutting down");
+    }
+
+    match reply_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(resp) => resp,
+        Err(_) => IpcResponse::err("timed out waiting for player response"),
+    }
+}
+
+/// Read a single bounded newline-delimited line (`<= MAX_JSON_LINE_BYTES`).
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((MAX_JSON_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| format!("read error: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_JSON_LINE_BYTES {
+        return Err(format!(
+            "request exceeds maximum size of {MAX_JSON_LINE_BYTES} bytes"
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| "request is not valid UTF-8".to_string())
+}
+
+/// Start cross-platform `--stdio-ipc` loop reading JSON lines on stdin and writing responses on stdout.
+pub fn spawn_stdio_ipc(
+    shared: Arc<RwLock<SharedPlayerState>>,
+    action_tx: Sender<IpcEnvelope>,
+    stop_flag: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        while !stop_flag.load(Ordering::Relaxed) {
+            match read_bounded_line(&mut reader) {
+                Ok(Some(line)) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let resp = handle_json_line(&line, &shared, &action_tx);
+                    if let Ok(json) = serde_json::to_string(&resp) {
+                        let mut out = io::stdout().lock();
+                        let _ = writeln!(out, "{json}");
+                        let _ = out.flush();
+                    }
+                }
+                Ok(None) => {
+                    // Parent closed stdin — exit cleanly.
+                    let (reply_tx, _) = mpsc::sync_channel(1);
+                    let _ = action_tx.send(IpcEnvelope {
+                        action: IpcAction::Stop,
+                        reply: reply_tx,
+                    });
+                    break;
+                }
+                Err(err) => {
+                    let resp = IpcResponse::err(err);
+                    if let Ok(json) = serde_json::to_string(&resp) {
+                        let mut out = io::stdout().lock();
+                        let _ = writeln!(out, "{json}");
+                        let _ = out.flush();
+                    }
+                    break;
+                }
+            }
+        }
+    })
+}
+
+// ============================================================================
+// Unix Domain Socket Server & Client (macOS / Linux)
+// ============================================================================
+
+#[cfg(unix)]
+mod unix_ipc {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    pub struct IpcServer {
+        socket_path: PathBuf,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl IpcServer {
+        pub fn start(
+            explicit_path: Option<PathBuf>,
+            shared: Arc<RwLock<SharedPlayerState>>,
+            action_tx: Sender<IpcEnvelope>,
+        ) -> Result<Self, String> {
+            let socket_path = match explicit_path {
+                Some(path) => {
+                    if let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            format!("failed to create socket dir '{}': {e}", parent.display())
+                        })?;
+                    }
+                    path
+                }
+                None => default_socket_path()?,
+            };
+
+            if socket_path.as_os_str().len() > MAX_UNIX_SOCKET_PATH_LEN {
+                return Err(format!(
+                    "IPC socket path too long ({} bytes, max {}): '{}'",
+                    socket_path.as_os_str().len(),
+                    MAX_UNIX_SOCKET_PATH_LEN,
+                    socket_path.display()
+                ));
+            }
+
+            // Refuse to clobber a live instance; clean up stale socket files from crashed runs.
+            if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to bind IPC socket over symlink '{}'",
+                        socket_path.display()
+                    ));
+                }
+                match UnixStream::connect(&socket_path) {
+                    Ok(_) => {
+                        return Err(format!(
+                            "another plim instance is already listening on '{}'",
+                            socket_path.display()
+                        ));
+                    }
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&socket_path);
+                    }
+                }
+            }
+
+            let listener = UnixListener::bind(&socket_path).map_err(|e| {
+                format!(
+                    "failed to bind IPC socket '{}': {e}",
+                    socket_path.display()
+                )
+            })?;
+
+            // Restrict socket permissions strictly to the owning user (0600).
+            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| format!("failed to configure IPC listener: {e}"))?;
+
+            if let Ok(mut guard) = ACTIVE_SOCKET_PATH.lock() {
+                *guard = Some(socket_path.clone());
+            }
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let active_clients = Arc::new(AtomicUsize::new(0));
+
+            let handle = thread::spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_CLIENTS {
+                                write_single_response(
+                                    stream,
+                                    &IpcResponse::err("too many concurrent IPC clients"),
+                                );
+                                continue;
+                            }
+                            active_clients.fetch_add(1, Ordering::AcqRel);
+                            let client_counter = Arc::clone(&active_clients);
+                            let client_shared = Arc::clone(&shared);
+                            let client_tx = action_tx.clone();
+                            thread::spawn(move || {
+                                handle_unix_client(stream, client_shared, client_tx);
+                                client_counter.fetch_sub(1, Ordering::AcqRel);
+                            });
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            });
+
+            Ok(Self {
+                socket_path,
+                stop,
+                handle: Some(handle),
+            })
+        }
+
+        #[cfg(test)]
+        pub fn socket_path(&self) -> &Path {
+            &self.socket_path
+        }
+    }
+
+    impl Drop for IpcServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            let _ = std::fs::remove_file(&self.socket_path);
+            if let Ok(mut guard) = ACTIVE_SOCKET_PATH.lock()
+                && guard.as_deref() == Some(self.socket_path.as_path())
+            {
+                *guard = None;
+            }
+        }
+    }
+
+    fn write_single_response(mut stream: UnixStream, resp: &IpcResponse) {
+        let _ = stream.set_write_timeout(Some(SERVER_CLIENT_TIMEOUT));
+        if let Ok(json) = serde_json::to_string(resp) {
+            let _ = writeln!(stream, "{json}");
+            let _ = stream.flush();
+        }
+    }
+
+    fn handle_unix_client(
+        mut stream: UnixStream,
+        shared: Arc<RwLock<SharedPlayerState>>,
+        action_tx: Sender<IpcEnvelope>,
+    ) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(SERVER_CLIENT_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SERVER_CLIENT_TIMEOUT));
+
+        let Ok(read_stream) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(read_stream);
+
+        loop {
+            match read_bounded_line(&mut reader) {
+                Ok(Some(line)) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let resp = handle_json_line(&line, &shared, &action_tx);
+                    if let Ok(json) = serde_json::to_string(&resp)
+                        && (writeln!(stream, "{json}").is_err() || stream.flush().is_err())
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let resp = IpcResponse::err(err);
+                    if let Ok(json) = serde_json::to_string(&resp) {
+                        let _ = writeln!(stream, "{json}");
+                        let _ = stream.flush();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Resolve and verify a strictly user-private `0700` runtime directory for per-PID sockets.
+    pub fn ensure_secure_runtime_dir() -> Result<PathBuf, String> {
+        let uid = unsafe { libc::geteuid() };
+        let mut candidates = Vec::new();
+
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !xdg.is_empty()
+        {
+            candidates.push(PathBuf::from(xdg).join("plim"));
+        }
+        if let Some(tmp) = std::env::var_os("TMPDIR")
+            && !tmp.is_empty()
+        {
+            candidates.push(PathBuf::from(tmp).join("plim"));
+        }
+        candidates.push(PathBuf::from(format!("/tmp/plim-{uid}")));
+
+        let mut last_err = String::from("no suitable runtime directory found");
+        for dir in candidates {
+            // Check path length headroom for `/plim-4294967295.sock` (~22 bytes).
+            if dir.as_os_str().len() + 22 > MAX_UNIX_SOCKET_PATH_LEN {
+                continue;
+            }
+            match prepare_private_dir(&dir, uid) {
+                Ok(()) => return Ok(dir),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn prepare_private_dir(dir: &Path, expected_uid: u32) -> Result<(), String> {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing to use unsafe IPC runtime path '{}'",
+                        dir.display()
+                    ));
+                }
+                if meta.uid() != expected_uid {
+                    return Err(format!(
+                        "IPC runtime dir '{}' is not owned by current user",
+                        dir.display()
+                    ));
+                }
+                if (meta.mode() & 0o077) != 0 {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|e| {
+                            format!("failed to secure IPC dir '{}': {e}", dir.display())
+                        })?;
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("failed to create IPC dir '{}': {e}", dir.display()))?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("failed to chmod IPC dir '{}': {e}", dir.display()))?;
+                Ok(())
+            }
+            Err(e) => Err(format!("failed to inspect IPC dir '{}': {e}", dir.display())),
+        }
+    }
+
+    pub fn default_socket_path() -> Result<PathBuf, String> {
+        let dir = ensure_secure_runtime_dir()?;
+        Ok(dir.join(format!("plim-{}.sock", std::process::id())))
+    }
+
+    #[derive(Debug, Serialize)]
+    pub struct DiscoveredInstance {
+        pub pid: Option<u32>,
+        pub socket: String,
+        pub responding: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub note: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub status: Option<StatusSnapshot>,
+    }
+
+    fn parse_pid_from_socket_name(path: &Path) -> Option<u32> {
+        let name = path.file_name()?.to_str()?;
+        let rest = name.strip_prefix("plim-")?.strip_suffix(".sock")?;
+        rest.parse().ok()
+    }
+
+    pub fn send_request_to_socket(
+        socket_path: &Path,
+        req: &IpcRequest,
+    ) -> Result<IpcResponse, String> {
+        let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+            if e.kind() == io::ErrorKind::ConnectionRefused {
+                let _ = std::fs::remove_file(socket_path);
+                format!("stale plim socket cleaned up: '{}'", socket_path.display())
+            } else {
+                format!(
+                    "failed to connect to plim socket '{}': {e}",
+                    socket_path.display()
+                )
+            }
+        })?;
+
+        let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+
+        let payload = serde_json::to_string(req)
+            .map_err(|e| format!("failed to encode IPC request: {e}"))?;
+        writeln!(stream, "{payload}")
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("failed to send IPC request: {e}"))?;
+
+        let mut reader = BufReader::new(stream);
+        match read_bounded_line(&mut reader) {
+            Ok(Some(line)) => serde_json::from_str::<IpcResponse>(&line)
+                .map_err(|e| format!("invalid JSON response from plim: {e}")),
+            Ok(None) => Err("plim closed IPC connection without responding".to_string()),
+            Err(_) => {
+                let pid_hint = parse_pid_from_socket_name(socket_path)
+                    .map(|p| format!(" (pid {p})"))
+                    .unwrap_or_default();
+                Err(format!(
+                    "plim{pid_hint} did not respond within {}ms (possibly suspended with Ctrl+Z)",
+                    CLIENT_IO_TIMEOUT.as_millis()
+                ))
+            }
+        }
+    }
+
+    fn discover_socket_files() -> Result<Vec<PathBuf>, String> {
+        let dir = ensure_secure_runtime_dir()?;
+        let mut entries: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+
+        let rd = std::fs::read_dir(&dir)
+            .map_err(|e| format!("failed to read IPC dir '{}': {e}", dir.display()))?;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if parse_pid_from_socket_name(&path).is_some() {
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                entries.push((modified, path));
+            }
+        }
+
+        // Most recently started instance first.
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(entries.into_iter().map(|(_, p)| p).collect())
+    }
+
+    pub fn list_instances() -> Result<Vec<DiscoveredInstance>, String> {
+        let sockets = discover_socket_files()?;
+        let mut live = Vec::new();
+
+        for sock in sockets {
+            let pid = parse_pid_from_socket_name(&sock);
+            match UnixStream::connect(&sock) {
+                Ok(mut stream) => {
+                    let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+                    let req = serde_json::to_string(&IpcRequest::Status).unwrap_or_default();
+                    let ok_write = writeln!(stream, "{req}")
+                        .and_then(|_| stream.flush())
+                        .is_ok();
+                    if !ok_write {
+                        continue;
+                    }
+                    let mut reader = BufReader::new(stream);
+                    match read_bounded_line(&mut reader) {
+                        Ok(Some(line)) => {
+                            if let Ok(resp) = serde_json::from_str::<IpcResponse>(&line)
+                                && resp.ok
+                            {
+                                live.push(DiscoveredInstance {
+                                    pid,
+                                    socket: sock.to_string_lossy().into_owned(),
+                                    responding: true,
+                                    note: None,
+                                    status: resp.status,
+                                });
+                            }
+                        }
+                        _ => {
+                            live.push(DiscoveredInstance {
+                                pid,
+                                socket: sock.to_string_lossy().into_owned(),
+                                responding: false,
+                                note: Some(
+                                    "not responding (possibly suspended with Ctrl+Z)".to_string(),
+                                ),
+                                status: None,
+                            });
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    // Clean up stale socket from a crashed/killed process.
+                    let _ = std::fs::remove_file(&sock);
+                }
+                Err(_) => {}
+            }
+        }
+
+        Ok(live)
+    }
+
+    pub fn resolve_target_socket(
+        pid: Option<u32>,
+        explicit_socket: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        if let Some(sock) = explicit_socket {
+            return Ok(sock.to_path_buf());
+        }
+        if let Some(p) = pid {
+            let dir = ensure_secure_runtime_dir()?;
+            let sock = dir.join(format!("plim-{p}.sock"));
+            if sock.exists() {
+                return Ok(sock);
+            }
+            return Err(format!("no running plim instance found for pid {p}"));
+        }
+
+        let sockets = discover_socket_files()?;
+        for sock in sockets {
+            match UnixStream::connect(&sock) {
+                Ok(_) => return Ok(sock),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    let _ = std::fs::remove_file(&sock);
+                }
+                Err(_) => {}
+            }
+        }
+        Err("no running plim instance found".to_string())
+    }
+}
+
+#[cfg(unix)]
+pub use unix_ipc::IpcServer;
+
+#[cfg(not(unix))]
+pub struct IpcServer;
+
+#[cfg(not(unix))]
+impl IpcServer {
+    pub fn start(
+        _explicit_path: Option<PathBuf>,
+        _shared: Arc<RwLock<SharedPlayerState>>,
+        _action_tx: Sender<IpcEnvelope>,
+    ) -> Result<Self, String> {
+        Err("Unix socket IPC is currently supported on macOS and Linux (use --stdio-ipc on Windows)".to_string())
+    }
+}
+
+/// Normalize paths on the `plim ctl` client side against the caller's working directory so
+/// `plim ctl append ./song.mp3` works even if `plim` was launched from a different directory.
+fn normalize_client_paths(raw_paths: &[String]) -> Vec<String> {
+    let cwd = std::env::current_dir().ok();
+    raw_paths
+        .iter()
+        .map(|raw| {
+            let p = Path::new(raw);
+            if p.is_absolute() || raw.contains("://") {
+                return raw.clone();
+            }
+            if let Some(base) = &cwd {
+                base.join(p).to_string_lossy().into_owned()
+            } else {
+                raw.clone()
+            }
+        })
+        .collect()
+}
+
+/// Execute `plim ctl ...` and print clean JSON to stdout.
+pub fn run_ctl(ctl: &CtlArgs) -> Result<(), String> {
+    #[cfg(not(unix))]
+    {
+        let _ = ctl;
+        return Err(
+            "plim ctl Unix socket IPC is currently supported on macOS and Linux (use --stdio-ipc on Windows)"
+                .to_string(),
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        if matches!(ctl.action, CtlAction::List) {
+            let instances = unix_ipc::list_instances()?;
+            let json = serde_json::to_string_pretty(&instances)
+                .map_err(|e| format!("failed to format JSON: {e}"))?;
+            println!("{json}");
+            return Ok(());
+        }
+
+        let socket = unix_ipc::resolve_target_socket(ctl.pid, ctl.socket.as_deref())?;
+        let req = match &ctl.action {
+            CtlAction::List => unreachable!(),
+            CtlAction::Status => IpcRequest::Status,
+            CtlAction::Pause => IpcRequest::Pause,
+            CtlAction::Resume => IpcRequest::Resume,
+            CtlAction::Toggle => IpcRequest::Toggle,
+            CtlAction::Stop => IpcRequest::Stop,
+            CtlAction::Seek { target } => match *target {
+                SeekSpec::Delta(d) => IpcRequest::Seek {
+                    delta: Some(d),
+                    position: None,
+                },
+                SeekSpec::Absolute(p) => IpcRequest::Seek {
+                    delta: None,
+                    position: Some(p),
+                },
+            },
+            CtlAction::Volume { value } => match *value {
+                VolumeSpec::Set(v) => IpcRequest::Volume {
+                    set: Some(v),
+                    delta: None,
+                },
+                VolumeSpec::Delta(d) => IpcRequest::Volume {
+                    set: None,
+                    delta: Some(d),
+                },
+            },
+            CtlAction::Mute { mode } => IpcRequest::Mute {
+                set: match mode {
+                    MuteArg::On => Some(true),
+                    MuteArg::Off => Some(false),
+                    MuteArg::Toggle => None,
+                },
+            },
+            CtlAction::Next => IpcRequest::Next,
+            CtlAction::Prev => IpcRequest::Prev,
+            CtlAction::Jump { index } => IpcRequest::Jump { index: *index },
+            CtlAction::Queue => IpcRequest::Queue,
+            CtlAction::Append { paths } => IpcRequest::Append {
+                paths: normalize_client_paths(paths),
+            },
+            CtlAction::Load { paths } => IpcRequest::Load {
+                paths: normalize_client_paths(paths),
+            },
+        };
+
+        let resp = unix_ipc::send_request_to_socket(&socket, &req)?;
+        let json = serde_json::to_string_pretty(&resp)
+            .map_err(|e| format!("failed to format JSON: {e}"))?;
+        println!("{json}");
+
+        if resp.ok {
+            Ok(())
+        } else {
+            Err(resp
+                .error
+                .unwrap_or_else(|| "IPC command failed".to_string()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_remote_urls_and_control_chars_in_paths() {
+        assert!(validate_local_paths(&["https://example.com/a.mp3".to_string()]).is_err());
+        assert!(validate_local_paths(&["file:///tmp/a.mp3".to_string()]).is_err());
+        assert!(validate_local_paths(&["bad\0path.mp3".to_string()]).is_err());
+        assert!(validate_local_paths(&["bad\npath.mp3".to_string()]).is_err());
+        assert!(validate_local_paths(&[]).is_err());
+    }
+
+    #[test]
+    fn json_request_status_and_queue_roundtrip() {
+        let shared = Arc::new(RwLock::new(SharedPlayerState::new(
+            85,
+            true,
+            vec![PathBuf::from("/music/a.flac"), PathBuf::from("/music/b.flac")],
+        )));
+        {
+            let mut g = shared.write().unwrap();
+            g.title = Some("So What".into());
+            g.artist = Some("Miles Davis".into());
+            g.audio_backend = "coreaudio".into();
+            g.audio_device = "Built-in Output".into();
+            g.duration_secs = Some(200.0);
+            g.path = "/music/a.flac".into();
+        }
+        let (tx, _rx) = mpsc::channel();
+
+        let status_resp = handle_json_line(r#"{"cmd":"status"}"#, &shared, &tx);
+        assert!(status_resp.ok);
+        let st = status_resp.status.expect("status payload");
+        assert_eq!(st.title.as_deref(), Some("So What"));
+        assert_eq!(st.artist.as_deref(), Some("Miles Davis"));
+        assert_eq!(st.volume, 85);
+        assert_eq!(st.track_count, 2);
+        assert!(st.loop_playback);
+
+        let queue_resp = handle_json_line(r#"{"cmd":"queue"}"#, &shared, &tx);
+        assert!(queue_resp.ok);
+        let q = queue_resp.queue.expect("queue payload");
+        assert_eq!(q.len(), 2);
+        assert!(q[0].current);
+        assert!(!q[1].current);
+
+        let bad_vol = handle_json_line(r#"{"cmd":"volume","set":200}"#, &shared, &tx);
+        assert!(!bad_vol.ok);
+    }
+
+    #[test]
+    fn bounded_line_rejects_oversized_requests() {
+        let huge = format!("{}\n", "a".repeat(MAX_JSON_LINE_BYTES + 16));
+        let mut cursor = io::Cursor::new(huge.into_bytes());
+        assert!(read_bounded_line(&mut cursor).is_err());
+
+        let small = "{\"cmd\":\"status\"}\n".to_string();
+        let mut cursor_ok = io::Cursor::new(small.into_bytes());
+        assert_eq!(
+            read_bounded_line(&mut cursor_ok).unwrap().as_deref(),
+            Some("{\"cmd\":\"status\"}\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_server_client_roundtrip_and_cleanup() {
+        let sock_path = PathBuf::from(format!("/tmp/plim_ipc_test_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let shared = Arc::new(RwLock::new(SharedPlayerState::new(
+            100,
+            false,
+            vec![PathBuf::from("test.wav")],
+        )));
+        let (tx, rx) = mpsc::channel::<IpcEnvelope>();
+
+        let server = IpcServer::start(Some(sock_path.clone()), Arc::clone(&shared), tx)
+            .expect("start unix IPC server");
+        assert!(server.socket_path().exists());
+
+        // Spawn tiny mock player responder for mutating command
+        let responder = thread::spawn(move || {
+            if let Ok(env) = rx.recv_timeout(Duration::from_secs(2)) {
+                assert!(matches!(env.action, IpcAction::Pause));
+                let _ = env.reply.send(IpcResponse::ok_message("paused"));
+            }
+        });
+
+        let st_resp = unix_ipc::send_request_to_socket(&sock_path, &IpcRequest::Status)
+            .expect("status over socket");
+        assert!(st_resp.ok);
+        assert_eq!(st_resp.status.unwrap().track_count, 1);
+
+        let pause_resp = unix_ipc::send_request_to_socket(&sock_path, &IpcRequest::Pause)
+            .expect("pause over socket");
+        assert!(pause_resp.ok);
+        assert_eq!(pause_resp.message.as_deref(), Some("paused"));
+
+        responder.join().unwrap();
+        drop(server);
+        assert!(!sock_path.exists(), "socket should be unlinked on drop");
+    }
+}

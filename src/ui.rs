@@ -18,7 +18,7 @@ const HELP_ROWS: &[(&str, &str, &str, &str)] = &[
     ("Space / p", "Pause / resume", "← / →", "Seek -5s/+5s"),
     ("↓ / ↑", "Seek -60s/+60s", "9 / 0", "Volume - / +"),
     ("- / +", "Volume - / +", "m", "Toggle mute"),
-    ("< / >", "Prev / Next", "Enter", "Next track"),
+    ("< / > , .", "Prev / Next", "Enter", "Next track"),
     ("Ctrl+Z", "Suspend (bg)", "q / Esc", "Quit"),
 ];
 const HELP_LINE_COUNT: usize = 7;
@@ -100,11 +100,12 @@ pub fn raise_sigtstp() {
 #[cfg(not(unix))]
 pub fn raise_sigtstp() {}
 
-/// Install a panic hook that always restores terminal raw mode and title before printing panic output.
+/// Install a panic hook that always restores terminal raw mode, title, and IPC socket cleanup.
 pub fn install_panic_hook() {
     PANIC_HOOK_INSTALLED.call_once(|| {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            crate::ipc::cleanup_registered_socket();
             if TITLE_PUSHED.swap(false, Ordering::SeqCst) {
                 let _ = io::stdout().write_all(b"\x1b[23;0t");
             }
@@ -649,6 +650,11 @@ impl StatusLine {
         self.help_visible
     }
 
+    pub fn set_total_tracks(&mut self, total: usize) {
+        self.total_tracks = total;
+        self.last_rendered.clear();
+    }
+
     pub fn show_transient(&mut self, msg: impl Into<String>, duration: Duration) {
         self.transient = Some((msg.into(), Instant::now() + duration));
     }
@@ -832,8 +838,8 @@ pub fn map_crossterm_key(key: KeyEvent) -> Option<Command> {
             Some(Command::VolumeDelta(VOLUME_STEP))
         }
         KeyCode::Char('m') | KeyCode::Char('M') => Some(Command::ToggleMute),
-        KeyCode::Char('<') => Some(Command::PrevTrack),
-        KeyCode::Char('>') | KeyCode::Enter => Some(Command::NextTrack),
+        KeyCode::Char('<') | KeyCode::Char(',') => Some(Command::PrevTrack),
+        KeyCode::Char('>') | KeyCode::Char('.') | KeyCode::Enter => Some(Command::NextTrack),
         KeyCode::Char('?') => Some(Command::ToggleHelp),
         KeyCode::Esc => Some(Command::Escape),
         KeyCode::Char('q') | KeyCode::Char('Q') => Some(Command::Quit),
@@ -970,7 +976,9 @@ mod tests {
         assert_eq!(map_crossterm_key(key(KeyCode::Char('+'))), Some(Command::VolumeDelta(5)));
         assert_eq!(map_crossterm_key(key(KeyCode::Char('m'))), Some(Command::ToggleMute));
         assert_eq!(map_crossterm_key(key(KeyCode::Char('<'))), Some(Command::PrevTrack));
+        assert_eq!(map_crossterm_key(key(KeyCode::Char(','))), Some(Command::PrevTrack));
         assert_eq!(map_crossterm_key(key(KeyCode::Char('>'))), Some(Command::NextTrack));
+        assert_eq!(map_crossterm_key(key(KeyCode::Char('.'))), Some(Command::NextTrack));
         assert_eq!(map_crossterm_key(key(KeyCode::Enter)), Some(Command::NextTrack));
         assert_eq!(map_crossterm_key(key(KeyCode::Char('?'))), Some(Command::ToggleHelp));
         assert_eq!(map_crossterm_key(key(KeyCode::Char('q'))), Some(Command::Quit));

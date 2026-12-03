@@ -2,14 +2,15 @@ mod audio;
 mod cli;
 mod cover;
 mod decoder;
+mod ipc;
 mod ui;
 
 use std::io::{self, IsTerminal};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,10 +18,11 @@ use clap::Parser;
 use rtrb::Producer;
 
 use crate::audio::{AudioOutput, AudioResampler, PlaybackState, remap_channels};
-use crate::cli::{Args, CoverMode, OutputVerbosity, Playlist};
+use crate::cli::{Args, CoverMode, OutputVerbosity, Playlist, TopCommand};
 #[cfg(not(feature = "cover-window"))]
 use crate::cover::CoverArt;
 use crate::decoder::{DecodeEvent, TrackDecoder, clamp_seek_target};
+use crate::ipc::{IpcAction, IpcEnvelope, IpcResponse, IpcServer, SharedPlayerState};
 use crate::ui::{Command, StatusLine, TerminalGuard};
 
 #[cfg(feature = "cover-window")]
@@ -45,12 +47,39 @@ enum TrackOutcome {
     Finished,
     Next,
     Prev,
+    Jump(usize),
+    Load(Vec<PathBuf>),
     Quit,
+}
+
+struct PlayerOptions {
+    initial_volume: u16,
+    initial_start: Option<f64>,
+    cover_mode: CoverMode,
+    verbosity: OutputVerbosity,
+    ipc_socket: Option<PathBuf>,
+    no_ipc: bool,
+    stdio_ipc: bool,
 }
 
 fn main() -> ExitCode {
     ui::install_panic_hook();
     let args = Args::parse();
+
+    if let Some(TopCommand::Ctl(ctl)) = &args.command {
+        return match ipc::run_ctl(ctl) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("plim ctl: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if args.inputs.is_empty() {
+        eprintln!("plim: missing <INPUT> (run 'plim --help' for usage)");
+        return ExitCode::FAILURE;
+    }
 
     let tracks = match cli::resolve_inputs(&args.inputs) {
         Ok(t) => t,
@@ -61,11 +90,26 @@ fn main() -> ExitCode {
     };
 
     let playlist = Playlist::new(tracks, args.shuffle, args.loop_playback);
-    let cover_mode = args.effective_cover_mode();
+    let cover_mode = if args.stdio_ipc && args.cover == CoverMode::Terminal {
+        CoverMode::None
+    } else {
+        args.effective_cover_mode()
+    };
     let verbosity = args.output_verbosity();
+
+    let opts = PlayerOptions {
+        initial_volume: args.volume,
+        initial_start: args.start,
+        cover_mode,
+        verbosity,
+        ipc_socket: args.ipc,
+        no_ipc: args.no_ipc,
+        stdio_ipc: args.stdio_ipc,
+    };
+
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
 
-    if cover_mode == CoverMode::Window {
+    if opts.cover_mode == CoverMode::Window {
         #[cfg(feature = "cover-window")]
         {
             match cover::window::create_event_loop() {
@@ -75,10 +119,7 @@ fn main() -> ExitCode {
                     let player_thread = thread::spawn(move || {
                         let code = run_player(
                             playlist,
-                            args.volume,
-                            args.start,
-                            cover_mode,
-                            verbosity,
+                            opts,
                             worker_cmd_tx,
                             cmd_rx,
                             Some(worker_window.clone()),
@@ -95,16 +136,9 @@ fn main() -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("plim: warning: {err} (continuing without cover window)");
-                    return run_player(
-                        playlist,
-                        args.volume,
-                        args.start,
-                        CoverMode::None,
-                        verbosity,
-                        cmd_tx,
-                        cmd_rx,
-                        None,
-                    );
+                    let mut fallback_opts = opts;
+                    fallback_opts.cover_mode = CoverMode::None;
+                    return run_player(playlist, fallback_opts, cmd_tx, cmd_rx, None);
                 }
             }
         }
@@ -114,50 +148,74 @@ fn main() -> ExitCode {
             eprintln!(
                 "plim: warning: built without 'cover-window' feature (continuing without cover window)"
             );
-            return run_player(
-                playlist,
-                args.volume,
-                args.start,
-                CoverMode::None,
-                verbosity,
-                cmd_tx,
-                cmd_rx,
-                None,
-            );
+            let mut fallback_opts = opts;
+            fallback_opts.cover_mode = CoverMode::None;
+            return run_player(playlist, fallback_opts, cmd_tx, cmd_rx, None);
         }
     }
 
-    run_player(
-        playlist,
-        args.volume,
-        args.start,
-        cover_mode,
-        verbosity,
-        cmd_tx,
-        cmd_rx,
-        None,
-    )
+    run_player(playlist, opts, cmd_tx, cmd_rx, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_player(
     mut playlist: Playlist,
-    initial_volume: u16,
-    initial_start: Option<f64>,
-    cover_mode: CoverMode,
-    verbosity: OutputVerbosity,
+    opts: PlayerOptions,
     cmd_tx: Sender<Command>,
     cmd_rx: Receiver<Command>,
     window_handle: Option<CoverWindowHandle>,
 ) -> ExitCode {
-    let mut terminal_guard = TerminalGuard::enter();
-    let stop_input = Arc::new(AtomicBool::new(false));
-    let fg_input_enabled = Arc::new(AtomicBool::new(terminal_guard.is_foreground_active()));
+    let shared_state = Arc::new(RwLock::new(SharedPlayerState::new(
+        opts.initial_volume,
+        playlist.is_looping(),
+        playlist.tracks().to_vec(),
+    )));
+    let (ipc_tx, ipc_rx) = mpsc::channel::<IpcEnvelope>();
 
-    // Spawn stdin reader whenever stdin is a TTY (even if launched in background with `&`),
-    // gating actual reads on `fg_input_enabled && is_foreground_tty()` so background processes
-    // never trigger SIGTTIN and seamlessly resume keyboard control on `fg`.
-    let input_thread = if io::stdin().is_terminal() {
+    // Start local Unix socket IPC:
+    // - Explicit `--ipc <PATH>` is fatal if bind fails.
+    // - Default per-PID socket is best-effort (never prevents audio playback in read-only sandboxes).
+    let _ipc_server = if opts.no_ipc {
+        None
+    } else if let Some(explicit) = opts.ipc_socket.clone() {
+        match IpcServer::start(Some(explicit), Arc::clone(&shared_state), ipc_tx.clone()) {
+            Ok(srv) => Some(srv),
+            Err(err) => {
+                eprintln!("plim: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if !opts.stdio_ipc {
+        IpcServer::start(None, Arc::clone(&shared_state), ipc_tx.clone()).ok()
+    } else {
+        None
+    };
+
+    let stop_stdio = Arc::new(AtomicBool::new(false));
+    let _stdio_thread = if opts.stdio_ipc {
+        Some(ipc::spawn_stdio_ipc(
+            Arc::clone(&shared_state),
+            ipc_tx.clone(),
+            Arc::clone(&stop_stdio),
+        ))
+    } else {
+        None
+    };
+
+    // In `--stdio-ipc` mode, keep stdout strictly clean for JSON-lines responses and skip raw mode.
+    let mut terminal_guard = if opts.stdio_ipc {
+        None
+    } else {
+        Some(TerminalGuard::enter())
+    };
+
+    let stop_input = Arc::new(AtomicBool::new(false));
+    let initial_fg = terminal_guard
+        .as_ref()
+        .map(|g| g.is_foreground_active())
+        .unwrap_or(false);
+    let fg_input_enabled = Arc::new(AtomicBool::new(initial_fg));
+
+    let input_thread = if !opts.stdio_ipc && io::stdin().is_terminal() {
         let stop_flag = Arc::clone(&stop_input);
         let fg_flag = Arc::clone(&fg_input_enabled);
         Some(thread::spawn(move || {
@@ -168,7 +226,6 @@ fn run_player(
                 }
                 if let Some(cmd) = ui::poll_terminal_command(Duration::from_millis(50)) {
                     if cmd == Command::Suspend {
-                        // Immediately stop touching stdin before SIGTSTP / `bg` takes effect.
                         fg_flag.store(false, Ordering::Release);
                     }
                     let is_quit = cmd == Command::Quit;
@@ -182,17 +239,20 @@ fn run_player(
         None
     };
 
-    let mut volume = initial_volume;
+    let mut volume = opts.initial_volume;
     let mut muted = false;
-    let mut pending_start = initial_start;
+    let mut pending_start = opts.initial_start;
     let mut any_played = false;
     let mut track_count = 0usize;
 
-    ui::print_app_banner(verbosity);
+    if !opts.stdio_ipc {
+        ui::print_app_banner(opts.verbosity);
+    }
 
     while let Some(path) = playlist.current().map(Path::to_path_buf) {
-        if track_count > 0
-            && verbosity != OutputVerbosity::SuperMinimal
+        if !opts.stdio_ipc
+            && track_count > 0
+            && opts.verbosity != OutputVerbosity::SuperMinimal
             && (!io::stdout().is_terminal() || ui::is_foreground_tty())
         {
             ui::write_line("");
@@ -202,16 +262,16 @@ fn run_player(
         let start_at = pending_start.take();
         match play_track(
             &path,
-            playlist.index(),
-            playlist.len(),
-            cover_mode,
-            verbosity,
+            &mut playlist,
+            &opts,
             &mut volume,
             &mut muted,
             start_at,
             &cmd_rx,
+            &ipc_rx,
+            &shared_state,
             window_handle.as_ref(),
-            &mut terminal_guard,
+            terminal_guard.as_mut(),
             &fg_input_enabled,
         ) {
             Ok(outcome) => {
@@ -227,11 +287,22 @@ fn run_player(
                             break;
                         }
                     }
+                    TrackOutcome::Jump(idx) => {
+                        if playlist.jump(idx).is_err() {
+                            break;
+                        }
+                    }
+                    TrackOutcome::Load(new_tracks) => {
+                        playlist.replace(new_tracks);
+                        sync_shared_queue(&shared_state, &playlist);
+                    }
                     TrackOutcome::Quit => break,
                 }
             }
             Err(err) => {
-                ui::write_warning(&format!("plim: {err}"));
+                if !opts.stdio_ipc {
+                    ui::write_warning(&format!("plim: {err}"));
+                }
                 if !playlist.advance_next() {
                     break;
                 }
@@ -239,14 +310,15 @@ fn run_player(
         }
     }
 
-    // In super-minimal mode, commit the single line cleanly once at program exit.
-    if verbosity == OutputVerbosity::SuperMinimal
+    if !opts.stdio_ipc
+        && opts.verbosity == OutputVerbosity::SuperMinimal
         && any_played
         && (!io::stdout().is_terminal() || ui::is_foreground_tty())
     {
         ui::write_line("");
     }
 
+    stop_stdio.store(true, Ordering::Relaxed);
     stop_input.store(true, Ordering::Relaxed);
     if let Some(handle) = input_thread {
         let _ = handle.join();
@@ -260,25 +332,33 @@ fn run_player(
     }
 }
 
+fn sync_shared_queue(shared: &Arc<RwLock<SharedPlayerState>>, playlist: &Playlist) {
+    if let Ok(mut g) = shared.write() {
+        g.track_index = playlist.index();
+        g.track_count = playlist.len();
+        g.queue_paths = playlist.tracks().to_vec();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn play_track(
     path: &Path,
-    track_idx: usize,
-    total_tracks: usize,
-    cover_mode: CoverMode,
-    verbosity: OutputVerbosity,
+    playlist: &mut Playlist,
+    opts: &PlayerOptions,
     volume: &mut u16,
     muted: &mut bool,
     start_secs: Option<f64>,
     cmd_rx: &Receiver<Command>,
+    ipc_rx: &Receiver<IpcEnvelope>,
+    shared_state: &Arc<RwLock<SharedPlayerState>>,
     window_handle: Option<&CoverWindowHandle>,
-    terminal_guard: &mut TerminalGuard,
+    mut terminal_guard: Option<&mut TerminalGuard>,
     fg_input_enabled: &Arc<AtomicBool>,
 ) -> Result<TrackOutcome, String> {
     let mut decoder = TrackDecoder::open(path)?;
     let track_info = decoder.info.clone();
 
-    let cover_art = if cover_mode == CoverMode::None {
+    let cover_art = if opts.cover_mode == CoverMode::None {
         None
     } else {
         cover::load_cover_art(path, track_info.embedded_cover.as_ref())
@@ -294,8 +374,27 @@ fn play_track(
     {
         match decoder.seek(start) {
             Ok(actual) => state.set_position_secs(actual),
-            Err(err) => ui::write_warning(&format!("plim: start seek ignored ({err})")),
+            Err(err) => {
+                if !opts.stdio_ipc {
+                    ui::write_warning(&format!("plim: start seek ignored ({err})"));
+                }
+            }
         }
+    }
+
+    // Publish active track & audio device metadata to shared IPC state.
+    if let Ok(mut g) = shared_state.write() {
+        g.audio_backend = ao_info.host_name.clone();
+        g.audio_device = ao_info.device_name.clone();
+        g.path = path.to_string_lossy().into_owned();
+        g.title = track_info.tags.title.clone();
+        g.artist = track_info.tags.artist.clone();
+        g.album = track_info.tags.album.clone();
+        g.duration_secs = track_info.duration_secs;
+        g.track_index = playlist.index();
+        g.track_count = playlist.len();
+        g.queue_paths = playlist.tracks().to_vec();
+        g.playback = Some(Arc::clone(&state));
     }
 
     let initial_title = ui::format_titlebar(
@@ -305,9 +404,8 @@ fn play_track(
         track_info.duration_secs,
     );
 
-    // Display cover art according to selected mode.
-    match cover_mode {
-        CoverMode::Terminal => {
+    match opts.cover_mode {
+        CoverMode::Terminal if !opts.stdio_ipc => {
             if let Some(art) = &cover_art {
                 cover::terminal::render_inline(art);
             }
@@ -317,18 +415,18 @@ fn play_track(
                 handle.set_cover(initial_title.clone(), cover_art.clone());
             }
         }
-        CoverMode::None => {}
+        _ => {}
     }
 
-    if !io::stdout().is_terminal() || ui::is_foreground_tty() {
+    if !opts.stdio_ipc && (!io::stdout().is_terminal() || ui::is_foreground_tty()) {
         ui::print_track_header(
             path,
-            track_idx,
-            total_tracks,
+            playlist.index(),
+            playlist.len(),
             &track_info,
             cover_art.as_ref(),
             &ao_info,
-            verbosity,
+            opts.verbosity,
         );
     }
 
@@ -356,12 +454,15 @@ fn play_track(
     });
 
     let short_label = ui::track_short_label(path, &track_info);
-    let mut status = StatusLine::new(verbosity, short_label, track_idx, total_tracks);
+    let mut status = StatusLine::new(opts.verbosity, short_label, playlist.index(), playlist.len());
     let osd_duration = Duration::from_millis(1500);
     let mut last_title = String::new();
-    let mut was_foreground = terminal_guard.is_foreground_active();
+    let mut was_foreground = terminal_guard
+        .as_ref()
+        .map(|g| g.is_foreground_active())
+        .unwrap_or(false);
 
-    // Drain any stale commands queued right at a track boundary, except Quit.
+    // Drain any stale keyboard commands queued right at a track boundary, except Quit.
     let mut outcome = None;
     while let Ok(cmd) = cmd_rx.try_recv() {
         if cmd == Command::Quit {
@@ -372,25 +473,31 @@ fn play_track(
 
     if outcome.is_none() {
         loop {
-            // Re-sync terminal raw mode if the process moved between background (`&`/`bg`) and foreground (`fg`).
-            let is_fg = terminal_guard.sync_foreground();
-            if is_fg != was_foreground {
-                fg_input_enabled.store(is_fg, Ordering::Release);
-                if is_fg {
-                    status.invalidate();
-                    last_title.clear();
-                } else {
-                    status.hide_help();
+            let is_fg = if let Some(guard) = terminal_guard.as_deref_mut() {
+                let fg = guard.sync_foreground();
+                if fg != was_foreground {
+                    fg_input_enabled.store(fg, Ordering::Release);
+                    if fg {
+                        status.invalidate();
+                        last_title.clear();
+                    } else {
+                        status.hide_help();
+                    }
+                    was_foreground = fg;
                 }
-                was_foreground = is_fg;
-            }
+                fg
+            } else {
+                false
+            };
 
             let pos = state.position_secs();
-            status.update(pos, track_info.duration_secs, state.is_paused());
+            if !opts.stdio_ipc {
+                status.update(pos, track_info.duration_secs, state.is_paused());
+            }
 
             let title = ui::format_titlebar(path, &track_info, pos, track_info.duration_secs);
             if title != last_title {
-                if is_fg {
+                if !opts.stdio_ipc && is_fg {
                     ui::set_terminal_title(&title);
                 }
                 if let Some(handle) = window_handle {
@@ -399,12 +506,34 @@ fn play_track(
                 last_title = title;
             }
 
+            // Process any incoming IPC control messages with low latency.
+            while let Ok(env) = ipc_rx.try_recv() {
+                if let Some(ipc_outcome) = handle_ipc_action(
+                    env,
+                    playlist,
+                    &state,
+                    &ctrl_tx,
+                    shared_state,
+                    &mut status,
+                    track_info.duration_secs,
+                    osd_duration,
+                ) {
+                    outcome = Some(ipc_outcome);
+                    break;
+                }
+            }
+            if outcome.is_some() {
+                break;
+            }
+
             if state.is_finished() {
                 if let Some(dur) = track_info.duration_secs {
-                    status.update(dur, Some(dur), false);
+                    if !opts.stdio_ipc {
+                        status.update(dur, Some(dur), false);
+                    }
                     let final_title = ui::format_titlebar(path, &track_info, dur, Some(dur));
                     if final_title != last_title {
-                        if is_fg {
+                        if !opts.stdio_ipc && is_fg {
                             ui::set_terminal_title(&final_title);
                         }
                         if let Some(handle) = window_handle {
@@ -416,7 +545,7 @@ fn play_track(
                 break;
             }
 
-            match cmd_rx.recv_timeout(Duration::from_millis(40)) {
+            match cmd_rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(Command::TogglePause) => {
                     state.toggle_pause();
                 }
@@ -437,24 +566,25 @@ fn play_track(
                     );
                 }
                 Ok(Command::ToggleHelp) => {
-                    status.toggle_help();
+                    if !opts.stdio_ipc {
+                        status.toggle_help();
+                    }
                 }
                 Ok(Command::Suspend) => {
-                    // Cleanly leave raw mode, print a newline, and stop via SIGTSTP.
-                    // On `bg`, we stay out of raw mode and keep playing in the background.
-                    // On `fg`, we transparently re-attach raw mode, titlebar, and live status.
-                    status.hide_help();
-                    status.finish(true);
-                    terminal_guard.suspend();
-                    fg_input_enabled.store(false, Ordering::Release);
-                    ui::raise_sigtstp();
+                    if let Some(guard) = terminal_guard.as_deref_mut() {
+                        status.hide_help();
+                        status.finish(true);
+                        guard.suspend();
+                        fg_input_enabled.store(false, Ordering::Release);
+                        ui::raise_sigtstp();
 
-                    let fg_now = terminal_guard.sync_foreground();
-                    fg_input_enabled.store(fg_now, Ordering::Release);
-                    was_foreground = fg_now;
-                    if fg_now {
-                        status.invalidate();
-                        last_title.clear();
+                        let fg_now = guard.sync_foreground();
+                        fg_input_enabled.store(fg_now, Ordering::Release);
+                        was_foreground = fg_now;
+                        if fg_now {
+                            status.invalidate();
+                            last_title.clear();
+                        }
                     }
                 }
                 Ok(Command::Escape) => {
@@ -489,12 +619,142 @@ fn play_track(
     *volume = state.volume();
     *muted = state.is_muted();
 
+    if let Ok(mut g) = shared_state.write() {
+        g.fallback_volume = *volume;
+        g.fallback_muted = *muted;
+        g.playback = None;
+    }
+
     let _ = ctrl_tx.send(DecodeControl::Stop);
     let _ = decode_thread.join();
     drop(audio_stream);
-    status.finish(verbosity != OutputVerbosity::SuperMinimal);
+    if !opts.stdio_ipc {
+        status.finish(opts.verbosity != OutputVerbosity::SuperMinimal);
+    }
 
     Ok(outcome.unwrap_or(TrackOutcome::Quit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ipc_action(
+    env: IpcEnvelope,
+    playlist: &mut Playlist,
+    state: &Arc<PlaybackState>,
+    ctrl_tx: &Sender<DecodeControl>,
+    shared_state: &Arc<RwLock<SharedPlayerState>>,
+    status: &mut StatusLine,
+    duration_secs: Option<f64>,
+    osd_duration: Duration,
+) -> Option<TrackOutcome> {
+    let snapshot_resp = |shared: &Arc<RwLock<SharedPlayerState>>| match shared.read() {
+        Ok(g) => IpcResponse::ok_status(g.snapshot()),
+        Err(_) => IpcResponse::err("player state unavailable"),
+    };
+
+    match env.action {
+        IpcAction::Pause => {
+            state.set_paused(true);
+            let _ = env.reply.send(snapshot_resp(shared_state));
+            None
+        }
+        IpcAction::Resume => {
+            state.set_paused(false);
+            let _ = env.reply.send(snapshot_resp(shared_state));
+            None
+        }
+        IpcAction::TogglePause => {
+            state.toggle_pause();
+            let _ = env.reply.send(snapshot_resp(shared_state));
+            None
+        }
+        IpcAction::SeekDelta(delta) => {
+            let target = clamp_seek_target(state.position_secs() + delta, duration_secs);
+            let _ = ctrl_tx.send(DecodeControl::Seek(target));
+            let _ = env
+                .reply
+                .send(IpcResponse::ok_message(format!("seeking to {target:.2}s")));
+            None
+        }
+        IpcAction::SeekAbsolute(pos) => {
+            let target = clamp_seek_target(pos, duration_secs);
+            let _ = ctrl_tx.send(DecodeControl::Seek(target));
+            let _ = env
+                .reply
+                .send(IpcResponse::ok_message(format!("seeking to {target:.2}s")));
+            None
+        }
+        IpcAction::SetVolume(vol) => {
+            let new_vol = state.set_volume(vol);
+            status.show_transient(format!("Volume: {new_vol}%"), osd_duration);
+            let _ = env.reply.send(snapshot_resp(shared_state));
+            None
+        }
+        IpcAction::VolumeDelta(delta) => {
+            let new_vol = state.adjust_volume(delta);
+            status.show_transient(format!("Volume: {new_vol}%"), osd_duration);
+            let _ = env.reply.send(snapshot_resp(shared_state));
+            None
+        }
+        IpcAction::SetMute(opt) => {
+            let now_muted = match opt {
+                Some(m) => {
+                    state.set_muted(m);
+                    m
+                }
+                None => state.toggle_mute(),
+            };
+            status.show_transient(
+                if now_muted { "Mute: yes" } else { "Mute: no" },
+                osd_duration,
+            );
+            let _ = env.reply.send(snapshot_resp(shared_state));
+            None
+        }
+        IpcAction::NextTrack => {
+            let _ = env.reply.send(IpcResponse::ok_message("next"));
+            Some(TrackOutcome::Next)
+        }
+        IpcAction::PrevTrack => {
+            let _ = env.reply.send(IpcResponse::ok_message("prev"));
+            Some(TrackOutcome::Prev)
+        }
+        IpcAction::Jump(idx) => {
+            if idx >= playlist.len() {
+                let _ = env.reply.send(IpcResponse::err(format!(
+                    "track index {idx} out of range (queue length is {})",
+                    playlist.len()
+                )));
+                None
+            } else {
+                let _ = env
+                    .reply
+                    .send(IpcResponse::ok_message(format!("jumping to track {idx}")));
+                Some(TrackOutcome::Jump(idx))
+            }
+        }
+        IpcAction::Append(new_tracks) => {
+            playlist.append(new_tracks);
+            sync_shared_queue(shared_state, playlist);
+            status.set_total_tracks(playlist.len());
+            let resp = match shared_state.read() {
+                Ok(g) => IpcResponse::ok_queue(g.queue_entries(), g.track_index, g.track_count),
+                Err(_) => IpcResponse::ok_message("appended"),
+            };
+            let _ = env.reply.send(resp);
+            None
+        }
+        IpcAction::Load(new_tracks) => {
+            let count = new_tracks.len();
+            let _ = env.reply.send(IpcResponse::ok_message(format!(
+                "loaded {count} track(s)"
+            )));
+            Some(TrackOutcome::Load(new_tracks))
+        }
+        IpcAction::Stop => {
+            let _ = env.reply.send(IpcResponse::ok_message("stopping"));
+            Some(TrackOutcome::Quit)
+        }
+    }
 }
 
 fn decode_loop(

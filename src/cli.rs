@@ -311,7 +311,7 @@ pub fn parse_volume_spec(raw: &str) -> Result<VolumeSpec, String> {
         let delta: i32 = rest
             .parse()
             .map_err(|_| format!("invalid relative volume '{raw}'"))?;
-        if delta < 0 || delta > 150 {
+        if !(0..=150).contains(&delta) {
             return Err(format!("volume delta out of range in '{raw}'"));
         }
         Ok(VolumeSpec::Delta(delta))
@@ -319,7 +319,7 @@ pub fn parse_volume_spec(raw: &str) -> Result<VolumeSpec, String> {
         let mag: i32 = rest
             .parse()
             .map_err(|_| format!("invalid relative volume '{raw}'"))?;
-        if mag < 0 || mag > 150 {
+        if !(0..=150).contains(&mag) {
             return Err(format!("volume delta out of range in '{raw}'"));
         }
         Ok(VolumeSpec::Delta(-mag))

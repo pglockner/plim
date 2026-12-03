@@ -380,14 +380,14 @@ pub fn remap_channels(input: &[f32], in_channels: usize, out_channels: usize, ou
             }
         }
         (2, 1) => {
-            for frame in input.chunks_exact(2) {
+            for frame in input.as_chunks::<2>().0 {
                 output.push(0.5 * (frame[0] + frame[1]));
             }
         }
         (6, 2) => {
             // Standard 5.1 (FL, FR, FC, LFE, RL, RR) downmix to stereo.
             const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
-            for frame in input.chunks_exact(6) {
+            for frame in input.as_chunks::<6>().0 {
                 let l = (frame[0] + INV_SQRT2 * frame[2] + INV_SQRT2 * frame[4]) * 0.6;
                 let r = (frame[1] + INV_SQRT2 * frame[2] + INV_SQRT2 * frame[5]) * 0.6;
                 output.push(l);
@@ -578,7 +578,7 @@ mod tests {
         let out_frames = out.len() / 2;
         // 0.1s at 48kHz is ~4800 frames (with FFT chunk alignment)
         assert!(
-            out_frames >= 4000 && out_frames <= 6000,
+            (4000..=6000).contains(&out_frames),
             "unexpected resampled frame count: {out_frames}"
         );
     }

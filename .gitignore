@@ -1,2 +1,4 @@
-/target
 .DS_Store
+/target
+.claude/settings.local.json
+*.local.md

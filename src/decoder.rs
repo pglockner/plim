@@ -154,7 +154,7 @@ impl TrackDecoder {
                 }
             }
         }
-        revisions.sort_by_key(|rev| metadata_priority(rev));
+        revisions.sort_by_key(metadata_priority);
 
         let mut tags = TrackTags::default();
         let mut embedded_cover: Option<EmbeddedCover> = None;
@@ -525,15 +525,10 @@ mod tests {
         let mut buf = Vec::new();
         let mut total_samples = 0usize;
         let mut peak = 0.0f32;
-        loop {
-            match decoder.decode_next(&mut buf).expect("decode") {
-                DecodeEvent::Samples { .. } => {
-                    total_samples += buf.len();
-                    for &s in &buf {
-                        peak = peak.max(s.abs());
-                    }
-                }
-                DecodeEvent::Eof => break,
+        while let DecodeEvent::Samples { .. } = decoder.decode_next(&mut buf).expect("decode") {
+            total_samples += buf.len();
+            for &s in &buf {
+                peak = peak.max(s.abs());
             }
         }
         assert!(

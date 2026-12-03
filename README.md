@@ -29,7 +29,11 @@ Play local audio like `mpv` — with no FFmpeg, no TUI, and no background daemon
 
 ## Installation
 
-### Prerequisites
+### Prebuilt binaries
+
+Download a release archive for macOS (Apple Silicon / Intel), Linux (`x86_64` / `aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/pglockner/plim/releases).
+
+### Prerequisites (building from source)
 
 - **macOS:** None (uses CoreAudio).
 - **Linux:** ALSA development headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora). Routes transparently through PipeWire/PulseAudio at runtime.

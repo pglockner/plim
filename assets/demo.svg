@@ -238,7 +238,7 @@
 
     <!-- Stylized App Title Line -->
     <text x="24" y="84" class="mono">
-      <tspan class="app-title">plim</tspan><tspan class="dim"> v0.2.2</tspan>
+      <tspan class="app-title">plim</tspan><tspan class="dim"> v0.2.3</tspan>
     </text>
 
     <!-- Inline Cover Art (above track info, flush-left) -->

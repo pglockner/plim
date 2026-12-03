@@ -1,0 +1,9 @@
+# Commits matching these regexes are left out of CHANGELOG.md
+^Bump version
+^Release v\d
+bump to \d
+^README
+demo\.svg
+^CI:
+^tests?[:/]
+^Update CHANGELOG

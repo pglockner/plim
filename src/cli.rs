@@ -22,6 +22,18 @@ pub enum CoverMode {
     None,
 }
 
+impl CoverMode {
+    /// Whether cover art is shown in the given view: the window in every view, inline art only
+    /// in the normal view (minimal and single-line views suppress it).
+    pub fn shows_cover(self, verbosity: OutputVerbosity) -> bool {
+        match self {
+            Self::None => false,
+            Self::Window => true,
+            Self::Terminal => verbosity == OutputVerbosity::Normal,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputVerbosity {
     /// Full mpv-style track info, tags, AO line, and status line.
@@ -208,25 +220,14 @@ impl Args {
         }
     }
 
-    pub fn configured_cover_mode(&self) -> CoverMode {
-        if self.no_cover {
-            CoverMode::None
-        } else {
-            self.cover
+    /// The cover mode for this run: `--no-cover` wins, and `--stdio-ipc` turns off inline art
+    /// (stdout carries JSON) while keeping `--cover=window`.
+    pub fn cover_mode(&self) -> CoverMode {
+        match self.cover {
+            _ if self.no_cover => CoverMode::None,
+            CoverMode::Terminal if self.stdio_ipc => CoverMode::None,
+            mode => mode,
         }
-    }
-
-    #[cfg(test)]
-    pub fn effective_cover_mode(&self) -> CoverMode {
-        if self.no_cover {
-            return CoverMode::None;
-        }
-        // In minimal / super-minimal modes, suppress inline terminal cover art by default
-        // (while still honoring explicit --cover=window).
-        if self.output_verbosity() != OutputVerbosity::Normal && self.cover == CoverMode::Terminal {
-            return CoverMode::None;
-        }
-        self.cover
     }
 }
 
@@ -620,7 +621,7 @@ mod tests {
     fn parse_cli_flags_and_defaults() {
         let args = Args::try_parse_from(["plim", "song.mp3"]).unwrap();
         assert_eq!(args.inputs, vec!["song.mp3"]);
-        assert_eq!(args.effective_cover_mode(), CoverMode::Terminal);
+        assert_eq!(args.cover_mode(), CoverMode::Terminal);
         assert!(!args.shuffle);
         assert!(!args.loop_playback);
         assert_eq!(args.volume, 100);
@@ -642,7 +643,7 @@ mod tests {
             "b.ogg",
         ])
         .unwrap();
-        assert_eq!(args.effective_cover_mode(), CoverMode::Window);
+        assert_eq!(args.cover_mode(), CoverMode::Window);
         assert!(args.shuffle);
         assert!(args.loop_playback);
         assert_eq!(args.volume, 125);
@@ -651,27 +652,40 @@ mod tests {
     }
 
     #[test]
-    fn no_cover_overrides_cover_mode() {
+    fn no_cover_and_stdio_ipc_override_cover_mode() {
         let args = Args::try_parse_from(["plim", "--cover=window", "--no-cover", "a.mp3"]).unwrap();
-        assert_eq!(args.effective_cover_mode(), CoverMode::None);
+        assert_eq!(args.cover_mode(), CoverMode::None);
+        // stdout carries JSON in --stdio-ipc, so inline art is off; the window is kept.
+        let stdio = Args::try_parse_from(["plim", "--stdio-ipc", "a.mp3"]).unwrap();
+        assert_eq!(stdio.cover_mode(), CoverMode::None);
+        let stdio_win =
+            Args::try_parse_from(["plim", "--stdio-ipc", "--cover=window", "a.mp3"]).unwrap();
+        assert_eq!(stdio_win.cover_mode(), CoverMode::Window);
+    }
+
+    #[test]
+    fn inline_cover_only_in_normal_view_but_window_in_every_view() {
+        use OutputVerbosity::*;
+        for view in [Normal, Minimal, SuperMinimal] {
+            assert_eq!(CoverMode::Terminal.shows_cover(view), view == Normal);
+            assert!(CoverMode::Window.shows_cover(view));
+            assert!(!CoverMode::None.shows_cover(view));
+        }
     }
 
     #[test]
     fn minimal_and_super_minimal_flags() {
         let normal = Args::try_parse_from(["plim", "a.mp3"]).unwrap();
         assert_eq!(normal.output_verbosity(), OutputVerbosity::Normal);
-        assert_eq!(normal.effective_cover_mode(), CoverMode::Terminal);
 
         let minimal = Args::try_parse_from(["plim", "--minimal", "a.mp3"]).unwrap();
         assert_eq!(minimal.output_verbosity(), OutputVerbosity::Minimal);
-        assert_eq!(minimal.effective_cover_mode(), CoverMode::None);
 
         let quiet = Args::try_parse_from(["plim", "-q", "a.mp3"]).unwrap();
         assert_eq!(quiet.output_verbosity(), OutputVerbosity::Minimal);
 
         let super_min = Args::try_parse_from(["plim", "--super-minimal", "a.mp3"]).unwrap();
         assert_eq!(super_min.output_verbosity(), OutputVerbosity::SuperMinimal);
-        assert_eq!(super_min.effective_cover_mode(), CoverMode::None);
 
         let single_with_win =
             Args::try_parse_from(["plim", "-Q", "--cover=window", "a.mp3"]).unwrap();
@@ -679,7 +693,7 @@ mod tests {
             single_with_win.output_verbosity(),
             OutputVerbosity::SuperMinimal
         );
-        assert_eq!(single_with_win.effective_cover_mode(), CoverMode::Window);
+        assert_eq!(single_with_win.cover_mode(), CoverMode::Window);
     }
 
     #[test]

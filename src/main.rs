@@ -91,11 +91,7 @@ fn main() -> ExitCode {
     };
 
     let playlist = Playlist::new(tracks, args.shuffle, args.loop_playback);
-    let cover_mode = if args.stdio_ipc && args.configured_cover_mode() == CoverMode::Terminal {
-        CoverMode::None
-    } else {
-        args.configured_cover_mode()
-    };
+    let cover_mode = args.cover_mode();
     let verbosity = args.output_verbosity();
 
     let opts = PlayerOptions {
@@ -370,11 +366,7 @@ fn play_track(
     let mut decoder = TrackDecoder::open(path)?;
     let track_info = decoder.info.clone();
 
-    let need_cover_now = match opts.cover_mode {
-        CoverMode::None => false,
-        CoverMode::Window => true,
-        CoverMode::Terminal => *verbosity == OutputVerbosity::Normal,
-    };
+    let need_cover_now = opts.cover_mode.shows_cover(*verbosity);
     let mut cover_art = if need_cover_now {
         cover::load_cover_art(path, track_info.embedded_cover.as_ref())
     } else {
@@ -426,12 +418,10 @@ fn play_track(
     );
 
     let mut cover_displayed = match opts.cover_mode {
-        CoverMode::Terminal if !opts.stdio_ipc && *verbosity == OutputVerbosity::Normal => {
-            cover_art
-                .as_ref()
-                .map(cover::terminal::render_inline)
-                .unwrap_or(false)
-        }
+        CoverMode::Terminal if need_cover_now => cover_art
+            .as_ref()
+            .map(cover::terminal::render_inline)
+            .unwrap_or(false),
         CoverMode::Window => {
             if let Some(handle) = window_handle {
                 handle.set_cover(initial_title.clone(), cover_art.clone());
@@ -623,8 +613,8 @@ fn play_track(
                         status.finish(true);
                         ui::print_divider();
 
-                        if next_mode == OutputVerbosity::Normal
-                            && opts.cover_mode == CoverMode::Terminal
+                        if opts.cover_mode == CoverMode::Terminal
+                            && opts.cover_mode.shows_cover(next_mode)
                         {
                             if !cover_loaded {
                                 cover_art =

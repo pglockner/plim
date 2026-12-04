@@ -21,7 +21,9 @@ pub fn detect_protocol() -> TerminalGraphics {
         return TerminalGraphics::None;
     }
 
-    let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+    let term = std::env::var("TERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if term == "dumb" {
         return TerminalGraphics::None;
     }
@@ -160,12 +162,7 @@ fn render_sixel(cover: &CoverArt) {
 }
 
 fn encode_sixel_rgb(img: &image::RgbImage) -> String {
-    const BAYER4: [[i16; 4]; 4] = [
-        [0, 8, 2, 10],
-        [12, 4, 14, 6],
-        [3, 11, 1, 9],
-        [15, 7, 13, 5],
-    ];
+    const BAYER4: [[i16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
     let w = img.width() as usize;
     let h = img.height() as usize;

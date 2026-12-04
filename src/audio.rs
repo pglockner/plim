@@ -179,8 +179,7 @@ impl AudioOutput {
 
         // Try to match the track's native sample rate if supported by the output device to avoid
         // resampling; otherwise fall back to the device's default output configuration.
-        let (stream_config, sample_format) =
-            choose_output_config(&device, preferred_sample_rate)?;
+        let (stream_config, sample_format) = choose_output_config(&device, preferred_sample_rate)?;
 
         let out_rate = stream_config.sample_rate;
         let out_channels = usize::from(stream_config.channels);
@@ -221,21 +220,46 @@ impl AudioOutput {
         };
 
         let stream = match sample_format {
-            SampleFormat::F32 => {
-                build_stream::<f32>(&device, &stream_config, consumer, cb_state, out_channels, err_fn)?
-            }
-            SampleFormat::I16 => {
-                build_stream::<i16>(&device, &stream_config, consumer, cb_state, out_channels, err_fn)?
-            }
-            SampleFormat::U16 => {
-                build_stream::<u16>(&device, &stream_config, consumer, cb_state, out_channels, err_fn)?
-            }
-            SampleFormat::I32 => {
-                build_stream::<i32>(&device, &stream_config, consumer, cb_state, out_channels, err_fn)?
-            }
-            SampleFormat::F64 => {
-                build_stream::<f64>(&device, &stream_config, consumer, cb_state, out_channels, err_fn)?
-            }
+            SampleFormat::F32 => build_stream::<f32>(
+                &device,
+                &stream_config,
+                consumer,
+                cb_state,
+                out_channels,
+                err_fn,
+            )?,
+            SampleFormat::I16 => build_stream::<i16>(
+                &device,
+                &stream_config,
+                consumer,
+                cb_state,
+                out_channels,
+                err_fn,
+            )?,
+            SampleFormat::U16 => build_stream::<u16>(
+                &device,
+                &stream_config,
+                consumer,
+                cb_state,
+                out_channels,
+                err_fn,
+            )?,
+            SampleFormat::I32 => build_stream::<i32>(
+                &device,
+                &stream_config,
+                consumer,
+                cb_state,
+                out_channels,
+                err_fn,
+            )?,
+            SampleFormat::F64 => build_stream::<f64>(
+                &device,
+                &stream_config,
+                consumer,
+                cb_state,
+                out_channels,
+                err_fn,
+            )?,
             other => {
                 return Err(format!("unsupported output sample format: {other:?}"));
             }
@@ -373,7 +397,12 @@ fn soft_clip(x: f32) -> f32 {
 }
 
 /// Remap interleaved `f32` samples from `in_channels` to `out_channels`.
-pub fn remap_channels(input: &[f32], in_channels: usize, out_channels: usize, output: &mut Vec<f32>) {
+pub fn remap_channels(
+    input: &[f32],
+    in_channels: usize,
+    out_channels: usize,
+    output: &mut Vec<f32>,
+) {
     output.clear();
     if in_channels == 0 || out_channels == 0 || input.is_empty() {
         return;
@@ -455,7 +484,9 @@ impl AudioResampler {
                 channels,
                 FixedSync::Input,
             )
-            .map_err(|e| format!("failed to initialize resampler ({in_rate}Hz -> {out_rate}Hz): {e}"))?;
+            .map_err(|e| {
+                format!("failed to initialize resampler ({in_rate}Hz -> {out_rate}Hz): {e}")
+            })?;
             Some(fft)
         };
 

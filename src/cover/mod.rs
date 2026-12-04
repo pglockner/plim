@@ -32,7 +32,7 @@ impl std::fmt::Debug for CoverArt {
     }
 }
 
-/// Load cover art from embedded Symphonia `Visual` metadata, falling back to `cover.*`/`folder.*`
+/// Load cover art from embedded Symphonia `Visual` metadata, falling back to `cover.*`/`folder.*`/`front.*`/`album.*`
 /// in the track's directory.
 pub fn load_cover_art(track_path: &Path, embedded: Option<&EmbeddedCover>) -> Option<CoverArt> {
     if let Some(emb) = embedded
@@ -44,11 +44,7 @@ pub fn load_cover_art(track_path: &Path, embedded: Option<&EmbeddedCover>) -> Op
     find_directory_cover(track_path)
 }
 
-fn decode_cover_bytes(
-    data: &[u8],
-    label: String,
-    format_hint: Option<&str>,
-) -> Option<CoverArt> {
+fn decode_cover_bytes(data: &[u8], label: String, format_hint: Option<&str>) -> Option<CoverArt> {
     let guessed_fmt = image::guess_format(data).ok();
     let image = image::load_from_memory(data).ok()?;
     let width = image.width();

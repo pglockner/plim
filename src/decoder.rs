@@ -16,6 +16,9 @@ use symphonia::core::meta::{
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 use symphonia_opus::OpusDecoder;
 
+/// Highest sample rate accepted from a file header (768 kHz covers every real format).
+const MAX_SAMPLE_RATE: u32 = 768_000;
+
 /// Build a shared codec registry containing all enabled Symphonia codecs plus pure-Rust Opus.
 fn codec_registry() -> &'static CodecRegistry {
     static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
@@ -106,8 +109,7 @@ pub struct TrackDecoder {
 
 impl TrackDecoder {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let file =
-            File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+        let file = File::open(path).map_err(|e| format!("cannot open: {e}"))?;
         let file_size = file.metadata().ok().map(|m| m.len());
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -121,13 +123,11 @@ impl TrackDecoder {
 
         let mut format = symphonia::default::get_probe()
             .probe(&hint, mss, fmt_opts, meta_opts)
-            .map_err(|e| {
-                format!("unsupported or unreadable audio file '{}': {e}", path.display())
-            })?;
+            .map_err(|e| format!("unsupported or unreadable audio: {e}"))?;
 
         let track = format
             .default_track(TrackType::Audio)
-            .ok_or_else(|| format!("no audio track found in '{}'", path.display()))?;
+            .ok_or_else(|| "no audio track found".to_string())?;
 
         let track_id = track.id;
         let time_base = track.time_base;
@@ -137,7 +137,7 @@ impl TrackDecoder {
             .codec_params
             .as_ref()
             .and_then(|p| p.audio())
-            .ok_or_else(|| format!("missing audio codec parameters in '{}'", path.display()))?
+            .ok_or_else(|| "missing audio codec parameters".to_string())?
             .clone();
 
         // Extract tags and visuals across all metadata revisions, prioritizing rich formats
@@ -175,7 +175,13 @@ impl TrackDecoder {
 
         let sample_rate = codec_params
             .sample_rate
-            .ok_or_else(|| format!("unknown sample rate in '{}'", path.display()))?;
+            .ok_or_else(|| "unknown sample rate".to_string())?;
+        // A crafted header can claim any rate; the resampler sizes its buffers from it.
+        if !(1..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+            return Err(format!(
+                "unsupported sample rate {sample_rate} Hz (max {MAX_SAMPLE_RATE} Hz)"
+            ));
+        }
 
         let channels = codec_params
             .channels
@@ -186,19 +192,17 @@ impl TrackDecoder {
         let codec_name = codec_display_name(codec_params.codec);
 
         let duration_secs = match (num_frames, time_base) {
-            (Some(frames), Some(tb)) => {
-                Timestamp::try_from(frames)
-                    .ok()
-                    .and_then(|ts| tb.calc_time(ts))
-                    .map(|t| t.as_secs_f64())
-                    .or_else(|| {
-                        if sample_rate > 0 {
-                            Some(frames as f64 / sample_rate as f64)
-                        } else {
-                            None
-                        }
-                    })
-            }
+            (Some(frames), Some(tb)) => Timestamp::try_from(frames)
+                .ok()
+                .and_then(|ts| tb.calc_time(ts))
+                .map(|t| t.as_secs_f64())
+                .or_else(|| {
+                    if sample_rate > 0 {
+                        Some(frames as f64 / sample_rate as f64)
+                    } else {
+                        None
+                    }
+                }),
             (Some(frames), None) if sample_rate > 0 => Some(frames as f64 / sample_rate as f64),
             _ => None,
         };
@@ -219,7 +223,7 @@ impl TrackDecoder {
 
         let decoder = codec_registry()
             .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
-            .map_err(|e| format!("failed to initialize decoder for '{}': {e}", path.display()))?;
+            .map_err(|e| format!("cannot initialize decoder: {e}"))?;
 
         let info = TrackInfo {
             codec_name,
@@ -407,8 +411,10 @@ fn extract_tags_from_container(container: &MetadataContainer, tags: &mut TrackTa
     }
 }
 
+/// Store a tag value, sanitized for the terminal (tags are untrusted file content).
 fn set_non_empty(slot: &mut Option<String>, val: String) {
-    let trimmed = val.trim();
+    let clean = crate::ui::sanitize(&val);
+    let trimmed = clean.trim();
     if !trimmed.is_empty() {
         *slot = Some(trimmed.to_string());
     }
@@ -462,7 +468,7 @@ fn short_media_type(mime: &str) -> String {
     } else if lower.contains("bmp") {
         "bmp".to_string()
     } else {
-        lower.trim_start_matches("image/").to_string()
+        crate::ui::sanitize(lower.trim_start_matches("image/"))
     }
 }
 
@@ -471,16 +477,17 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// Generate a minimal valid stereo 16-bit PCM WAV file containing a 440 Hz sine wave.
-    fn write_test_wav(path: &Path, sample_rate: u32, duration_secs: f32) {
+    /// Generate a minimal stereo 16-bit PCM WAV file containing a 440 Hz sine wave, preceded by
+    /// `prefix` (such as an ID3v2 tag).
+    fn write_test_wav(path: &Path, sample_rate: u32, num_frames: u32, prefix: &[u8]) {
         let channels: u16 = 2;
         let bits_per_sample: u16 = 16;
-        let num_frames = (sample_rate as f32 * duration_secs) as u32;
         let data_bytes = num_frames * u32::from(channels) * u32::from(bits_per_sample / 8);
-        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let byte_rate = sample_rate.wrapping_mul(u32::from(channels * (bits_per_sample / 8)));
         let block_align = channels * (bits_per_sample / 8);
 
         let mut f = File::create(path).unwrap();
+        f.write_all(prefix).unwrap();
         f.write_all(b"RIFF").unwrap();
         f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
         f.write_all(b"WAVE").unwrap();
@@ -506,6 +513,53 @@ mod tests {
         }
     }
 
+    /// An ID3v2.4 tag with UTF-8 text frames.
+    fn id3_tag(frames: &[(&[u8; 4], &str)]) -> Vec<u8> {
+        let syncsafe = |n: usize| (0..4).rev().map(move |i| ((n >> (7 * i)) & 0x7f) as u8);
+        let mut body = Vec::new();
+        for (id, text) in frames {
+            body.extend_from_slice(*id);
+            body.extend(syncsafe(text.len() + 1));
+            body.extend_from_slice(&[0, 0, 3]); // flags, then encoding 3 (UTF-8)
+            body.extend_from_slice(text.as_bytes());
+        }
+        let mut tag = b"ID3\x04\x00\x00".to_vec();
+        tag.extend(syncsafe(body.len()));
+        tag.extend_from_slice(&body);
+        tag
+    }
+
+    #[test]
+    fn crafted_tags_cannot_reach_the_terminal() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("plim_test_{}_esc.wav", std::process::id()));
+        let id3 = id3_tag(&[
+            (b"TIT2", "\x1b]0;pwned\x07Song\x1b[2J"),
+            (b"TPE1", "\x1b[31mBand\x1b[0m\u{9b}2J\n"),
+        ]);
+        write_test_wav(&tmp_path, 44_100, 100, &id3);
+
+        let decoder = TrackDecoder::open(&tmp_path).expect("open tagged wav");
+        let _ = std::fs::remove_file(&tmp_path);
+        let tags = &decoder.info.tags;
+        assert_eq!(tags.title.as_deref(), Some("Song"));
+        assert_eq!(tags.artist.as_deref(), Some("Band"));
+
+        let line = crate::ui::format_track_title_line(&tmp_path, &decoder.info, 0, 1, false);
+        assert_eq!(line, "♪  Band - Song");
+    }
+
+    #[test]
+    fn absurd_sample_rate_is_rejected_before_allocating() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("plim_test_{}_rate.wav", std::process::id()));
+        write_test_wav(&tmp_path, 4_000_000_000, 10, &[]);
+        let result = TrackDecoder::open(&tmp_path);
+        let _ = std::fs::remove_file(&tmp_path);
+        let err = result.err().expect("a 4 GHz header must be refused");
+        assert!(err.contains("sample rate"), "unexpected error: {err}");
+    }
+
     #[test]
     fn decode_and_seek_generated_wav() {
         let tmp_path = std::env::temp_dir().join(format!(
@@ -513,7 +567,7 @@ mod tests {
             std::process::id(),
             "decode_seek"
         ));
-        write_test_wav(&tmp_path, 44_100, 0.5);
+        write_test_wav(&tmp_path, 44_100, 22_050, &[]);
 
         let mut decoder = TrackDecoder::open(&tmp_path).expect("open wav");
         assert_eq!(decoder.info.codec_name, "pcm");

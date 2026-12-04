@@ -13,6 +13,21 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Linux audio headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - name: Check (default features)
+        run: cargo check --locked --all-targets
+      - name: Check (no default features)
+        run: cargo check --locked --all-targets --no-default-features
+
   lint:
     runs-on: ubuntu-24.04
     steps:
@@ -23,8 +38,10 @@ jobs:
           sudo apt-get install -y -qq libasound2-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
       - name: Clippy (default features)
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Clippy (no default features)

@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -102,11 +102,75 @@ pub fn raise_sigtstp() {
 #[cfg(not(unix))]
 pub fn raise_sigtstp() {}
 
-/// Install a panic hook that always restores terminal raw mode, title, and IPC socket cleanup.
+/// Why the player must stop on its own: 0 while running, `SHUTDOWN_PANIC` after a thread
+/// panicked, otherwise the number of the terminating signal that arrived.
+static SHUTDOWN: AtomicI32 = AtomicI32::new(0);
+const SHUTDOWN_PANIC: i32 = -1;
+
+/// A request to stop playback that did not come from the user's keys or IPC.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Shutdown {
+    Signal(i32),
+    Panic,
+}
+
+impl Shutdown {
+    /// Shell convention: 128 + signal number; 101 (Rust's panic code) after a panic.
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Signal(sig) => u8::try_from(128 + sig).unwrap_or(1),
+            Self::Panic => 101,
+        }
+    }
+}
+
+/// Returns the pending shutdown, if a signal or a panic asked the player to stop.
+pub fn pending_shutdown() -> Option<Shutdown> {
+    match SHUTDOWN.load(Ordering::SeqCst) {
+        0 => None,
+        SHUTDOWN_PANIC => Some(Shutdown::Panic),
+        sig => Some(Shutdown::Signal(sig)),
+    }
+}
+
+/// Turn SIGINT, SIGTERM and SIGHUP into a clean shutdown: the player loop sees the request,
+/// leaves raw mode and removes its socket. A second signal falls back to the default action.
+#[cfg(unix)]
+pub fn install_signal_handlers() {
+    extern "C" fn on_signal(sig: libc::c_int) {
+        // Only async-signal-safe work here: an atomic store, or `signal` + `raise`.
+        if SHUTDOWN
+            .compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // SAFETY: both calls are async-signal-safe and only reset/re-raise this signal.
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+        }
+    }
+
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only touches an atomic and async-signal-safe libc calls.
+        unsafe {
+            libc::signal(sig, handler);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn install_signal_handlers() {}
+
+/// Install a panic hook that always restores terminal raw mode, title, and IPC socket cleanup,
+/// and asks the player loop to stop (a panic on any thread leaves the player unusable).
 pub fn install_panic_hook() {
     PANIC_HOOK_INSTALLED.call_once(|| {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            let _ =
+                SHUTDOWN.compare_exchange(0, SHUTDOWN_PANIC, Ordering::SeqCst, Ordering::SeqCst);
             crate::ipc::cleanup_registered_socket();
             if TITLE_PUSHED.swap(false, Ordering::SeqCst) {
                 let _ = io::stdout().write_all(b"\x1b[23;0t");
@@ -203,31 +267,89 @@ pub fn print_divider() {
         return;
     }
     if use_ansi_style() {
-        write_line(&format!("{DIM}────────────────────────────────────────{RESET}"));
+        write_line(&format!(
+            "{DIM}────────────────────────────────────────{RESET}"
+        ));
     } else {
         write_line("----------------------------------------");
     }
 }
 
 /// Write a clean warning line to stderr without breaking raw-mode alignment.
+/// The text is sanitized, since warnings often quote file names.
 pub fn write_warning(text: &str) {
     let mut err = io::stderr().lock();
-    let _ = write!(err, "{text}\r\n");
+    let _ = write!(err, "{}\r\n", sanitize(text));
     let _ = err.flush();
+}
+
+/// Make untrusted text (tags, file names) safe to print: drop terminal escape sequences and
+/// every other control character, and turn tabs and line breaks into spaces.
+pub fn sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => skip_csi(&mut chars),
+                Some(']' | 'P' | 'X' | '^' | '_') => skip_control_string(&mut chars),
+                _ => {} // two-character sequence such as `ESC c`
+            },
+            '\u{9b}' => skip_csi(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_control_string(&mut chars),
+            '\t' | '\n' | '\r' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Skip CSI parameter and intermediate bytes up to and including the final byte.
+fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for c in chars.by_ref() {
+        if !('\x20'..='\x3f').contains(&c) {
+            break;
+        }
+    }
+}
+
+/// Skip an OSC/DCS-style string up to its terminator (BEL, `ESC \`, or C1 ST).
+fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        match c {
+            '\x07' | '\u{9c}' => break,
+            '\x1b' => {
+                chars.next_if_eq(&'\\');
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The file stem (or name) shown when a track has no title tag, sanitized for the terminal.
+/// The file name (with extension), safe to print.
+pub fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    sanitize(&name.to_string_lossy())
+}
+
+fn file_label(path: &Path) -> String {
+    let name = path
+        .file_stem()
+        .or_else(|| path.file_name())
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "track".into());
+    sanitize(&name)
 }
 
 /// Compute a short human-readable track label (used in minimal/super-minimal output).
 pub fn track_short_label(path: &Path, track: &TrackInfo) -> String {
-    let fallback = path
-        .file_stem()
-        .or_else(|| path.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("track");
-
     match (&track.tags.artist, &track.tags.title) {
         (Some(artist), Some(title)) => format!("{artist} - {title}"),
         (None, Some(title)) => title.clone(),
-        _ => fallback.to_string(),
+        _ => file_label(path),
     }
 }
 
@@ -250,12 +372,7 @@ pub fn format_titlebar(
         String::new()
     };
 
-    let pct = duration_secs.filter(|&d| d > 0.0).map(|dur| {
-        let pos = pos_secs.clamp(0.0, dur);
-        ((pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32
-    });
-
-    match pct {
+    match progress(pos_secs, duration_secs).1 {
         Some(p) => format!("{icon} {label}{queue_tag} ({p}%)"),
         None => format!("{icon} {label}{queue_tag}"),
     }
@@ -266,10 +383,7 @@ pub fn set_terminal_title(title: &str) {
     if !stdout_supports_ansi() || !is_foreground_tty() {
         return;
     }
-    let clean: String = title
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let clean = sanitize(title);
     let mut out = io::stdout().lock();
     let _ = write!(out, "\x1b]0;{clean}\x07");
     let _ = out.flush();
@@ -306,17 +420,10 @@ pub fn format_track_title_line(
     total_tracks: usize,
     styled: bool,
 ) -> String {
-    let title = track
-        .tags
-        .title
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .or_else(|| path.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("track")
-        });
+    let title = match track.tags.title.as_deref() {
+        Some(t) if !t.trim().is_empty() => t.to_string(),
+        _ => file_label(path),
+    };
 
     let artist = track
         .tags
@@ -335,7 +442,9 @@ pub fn format_track_title_line(
             Some(a) => format!(
                 "{CYAN}♪{RESET}  {ITALIC}{a}{RESET} {DIM}-{RESET} {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}"
             ),
-            None => format!("{CYAN}♪{RESET}  {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}"),
+            None => {
+                format!("{CYAN}♪{RESET}  {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}")
+            }
         }
     } else {
         match artist {
@@ -432,7 +541,10 @@ pub fn print_track_header(
         ),
     };
     if styled {
-        let _ = write!(out, "{CYAN}●{RESET} {BOLD}Audio{RESET}  {DIM}{audio_detail}{RESET}\r\n");
+        let _ = write!(
+            out,
+            "{CYAN}●{RESET} {BOLD}Audio{RESET}  {DIM}{audio_detail}{RESET}\r\n"
+        );
     } else {
         let _ = write!(out, "● Audio  {audio_detail}\r\n");
     }
@@ -487,28 +599,28 @@ pub fn format_time(secs: f64) -> String {
     format!("{hours:02}:{mins:02}:{seconds:02}")
 }
 
-/// Format the inline `mpv`-style playback status line (plain text).
-#[cfg(test)]
-pub fn format_status_line(
-    pos_secs: f64,
-    duration_secs: Option<f64>,
-    paused: bool,
-    transient_osd: Option<&str>,
-) -> String {
-    format_status_line_impl(pos_secs, duration_secs, paused, transient_osd, false)
+/// Playback position clamped to the track, and the whole percentage played when the duration
+/// is known.
+pub fn progress(pos_secs: f64, duration_secs: Option<f64>) -> (f64, Option<u32>) {
+    match duration_secs {
+        Some(dur) if dur > 0.0 => {
+            let pos = pos_secs.clamp(0.0, dur);
+            (pos, Some(((pos / dur) * 100.0).round() as u32))
+        }
+        Some(_) => (0.0, None),
+        None => (pos_secs.max(0.0), None),
+    }
 }
 
-fn format_status_line_impl(
+/// Format the inline `mpv`-style playback status line.
+fn format_status_line(
     pos_secs: f64,
     duration_secs: Option<f64>,
     paused: bool,
     transient_osd: Option<&str>,
     styled: bool,
 ) -> String {
-    let pos = match duration_secs {
-        Some(dur) => pos_secs.clamp(0.0, dur.max(0.0)),
-        None => pos_secs.max(0.0),
-    };
+    let (pos, pct) = progress(pos_secs, duration_secs);
 
     let prefix = if paused {
         if styled {
@@ -520,9 +632,8 @@ fn format_status_line_impl(
         String::new()
     };
 
-    let mut line = match duration_secs {
-        Some(dur) if dur > 0.0 => {
-            let pct = ((pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32;
+    let mut line = match (duration_secs, pct) {
+        (Some(dur), Some(pct)) => {
             if styled {
                 format!(
                     "{prefix}{BOLD}A:{RESET} {} {DIM}/{RESET} {} {DIM}({pct}%){RESET}",
@@ -558,31 +669,9 @@ fn format_status_line_impl(
     line
 }
 
-/// Format the single-line super-minimal status line (plain text).
-#[cfg(test)]
-pub fn format_super_minimal_line(
-    track_label: &str,
-    track_idx: usize,
-    total_tracks: usize,
-    pos_secs: f64,
-    duration_secs: Option<f64>,
-    paused: bool,
-    transient_osd: Option<&str>,
-) -> String {
-    format_super_minimal_line_impl(
-        track_label,
-        track_idx,
-        total_tracks,
-        pos_secs,
-        duration_secs,
-        paused,
-        transient_osd,
-        false,
-    )
-}
-
+/// Format the single-line super-minimal status line.
 #[allow(clippy::too_many_arguments)]
-fn format_super_minimal_line_impl(
+fn format_super_minimal_line(
     track_label: &str,
     track_idx: usize,
     total_tracks: usize,
@@ -592,10 +681,7 @@ fn format_super_minimal_line_impl(
     transient_osd: Option<&str>,
     styled: bool,
 ) -> String {
-    let pos = match duration_secs {
-        Some(dur) => pos_secs.clamp(0.0, dur.max(0.0)),
-        None => pos_secs.max(0.0),
-    };
+    let (pos, pct) = progress(pos_secs, duration_secs);
 
     let icon = if styled {
         if paused {
@@ -615,9 +701,8 @@ fn format_super_minimal_line_impl(
         String::new()
     };
 
-    let mut line = match duration_secs {
-        Some(dur) if dur > 0.0 => {
-            let pct = ((pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32;
+    let mut line = match (duration_secs, pct) {
+        (Some(dur), Some(pct)) => {
             if styled {
                 format!(
                     "{icon} {ITALIC}{track_label}{RESET}{DIM}{queue_tag}{RESET}  {} {DIM}/{RESET} {} {DIM}({pct}%){RESET}",
@@ -723,7 +808,7 @@ impl StatusLine {
         let styled = use_ansi_style();
 
         match self.verbosity {
-            OutputVerbosity::SuperMinimal => format_super_minimal_line_impl(
+            OutputVerbosity::SuperMinimal => format_super_minimal_line(
                 &self.track_label,
                 self.track_idx,
                 self.total_tracks,
@@ -734,7 +819,7 @@ impl StatusLine {
                 styled,
             ),
             OutputVerbosity::Normal | OutputVerbosity::Minimal => {
-                format_status_line_impl(pos_secs, duration_secs, paused, osd, styled)
+                format_status_line(pos_secs, duration_secs, paused, osd, styled)
             }
         }
     }
@@ -844,11 +929,7 @@ impl StatusLine {
                 "\r\n──────────────── Press ? or Esc to dismiss ──────────────\x1b[K"
             );
         }
-        let _ = write!(
-            out,
-            "\x1b[{HELP_LINE_COUNT}A\r{}\x1b[K",
-            self.last_rendered
-        );
+        let _ = write!(out, "\x1b[{HELP_LINE_COUNT}A\r{}\x1b[K", self.last_rendered);
         let _ = out.flush();
         self.help_visible = true;
     }
@@ -943,24 +1024,27 @@ mod tests {
     #[test]
     fn format_status_line_variants() {
         assert_eq!(
-            format_status_line(11.0, Some(300.0), false, None),
+            format_status_line(11.0, Some(300.0), false, None, false),
             "A: 00:00:11 / 00:05:00 (4%)"
         );
         assert_eq!(
-            format_status_line(11.0, Some(300.0), true, None),
+            format_status_line(11.0, Some(300.0), true, None, false),
             "(Paused) A: 00:00:11 / 00:05:00 (4%)"
         );
         assert_eq!(
-            format_status_line(11.0, Some(300.0), false, Some("Volume: 85%")),
+            format_status_line(11.0, Some(300.0), false, Some("Volume: 85%"), false),
             "A: 00:00:11 / 00:05:00 (4%)  Volume: 85%"
         );
-        assert_eq!(format_status_line(11.0, None, false, None), "A: 00:00:11");
+        assert_eq!(
+            format_status_line(11.0, None, false, None, false),
+            "A: 00:00:11"
+        );
     }
 
     #[test]
     fn format_super_minimal_line_variants() {
         assert_eq!(
-            format_super_minimal_line("Artist - Song", 0, 1, 11.0, Some(300.0), false, None),
+            format_super_minimal_line("Artist - Song", 0, 1, 11.0, Some(300.0), false, None, false),
             "▶ Artist - Song  00:00:11 / 00:05:00 (4%)"
         );
         assert_eq!(
@@ -971,7 +1055,8 @@ mod tests {
                 11.0,
                 Some(300.0),
                 true,
-                Some("Volume: 80%")
+                Some("Volume: 80%"),
+                false
             ),
             "⏸ Artist - Song [2/10]  00:00:11 / 00:05:00 (4%)  Volume: 80%"
         );
@@ -1099,25 +1184,82 @@ mod tests {
     #[test]
     fn keybindings_map_correctly() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        assert_eq!(map_crossterm_key(key(KeyCode::Char(' '))), Some(Command::TogglePause));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('p'))), Some(Command::TogglePause));
-        assert_eq!(map_crossterm_key(key(KeyCode::Left)), Some(Command::Seek(-5.0)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Right)), Some(Command::Seek(5.0)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Down)), Some(Command::Seek(-60.0)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Up)), Some(Command::Seek(60.0)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('9'))), Some(Command::VolumeDelta(-5)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('0'))), Some(Command::VolumeDelta(5)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('-'))), Some(Command::VolumeDelta(-5)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('+'))), Some(Command::VolumeDelta(5)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('m'))), Some(Command::ToggleMute));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('<'))), Some(Command::PrevTrack));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char(','))), Some(Command::PrevTrack));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('>'))), Some(Command::NextTrack));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('.'))), Some(Command::NextTrack));
-        assert_eq!(map_crossterm_key(key(KeyCode::Enter)), Some(Command::NextTrack));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('v'))), Some(Command::CycleView));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('?'))), Some(Command::ToggleHelp));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('q'))), Some(Command::Quit));
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char(' '))),
+            Some(Command::TogglePause)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('p'))),
+            Some(Command::TogglePause)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Left)),
+            Some(Command::Seek(-5.0))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Right)),
+            Some(Command::Seek(5.0))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Down)),
+            Some(Command::Seek(-60.0))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Up)),
+            Some(Command::Seek(60.0))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('9'))),
+            Some(Command::VolumeDelta(-5))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('0'))),
+            Some(Command::VolumeDelta(5))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('-'))),
+            Some(Command::VolumeDelta(-5))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('+'))),
+            Some(Command::VolumeDelta(5))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('m'))),
+            Some(Command::ToggleMute)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('<'))),
+            Some(Command::PrevTrack)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char(','))),
+            Some(Command::PrevTrack)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('>'))),
+            Some(Command::NextTrack)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('.'))),
+            Some(Command::NextTrack)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Enter)),
+            Some(Command::NextTrack)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('v'))),
+            Some(Command::CycleView)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('?'))),
+            Some(Command::ToggleHelp)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('q'))),
+            Some(Command::Quit)
+        );
         assert_eq!(map_crossterm_key(key(KeyCode::Esc)), Some(Command::Escape));
         assert_eq!(
             map_crossterm_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),

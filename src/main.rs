@@ -71,7 +71,7 @@ fn main() -> ExitCode {
         return match ipc::run_ctl(ctl) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("plim ctl: {err}");
+                ui::write_warning(&format!("plim ctl: {err}"));
                 ExitCode::FAILURE
             }
         };
@@ -85,17 +85,13 @@ fn main() -> ExitCode {
     let tracks = match cli::resolve_inputs(&args.inputs) {
         Ok(t) => t,
         Err(err) => {
-            eprintln!("plim: {err}");
+            ui::write_warning(&format!("plim: {err}"));
             return ExitCode::FAILURE;
         }
     };
 
     let playlist = Playlist::new(tracks, args.shuffle, args.loop_playback);
-    let cover_mode = if args.stdio_ipc && args.configured_cover_mode() == CoverMode::Terminal {
-        CoverMode::None
-    } else {
-        args.configured_cover_mode()
-    };
+    let cover_mode = args.cover_mode();
     let verbosity = args.output_verbosity();
 
     let opts = PlayerOptions {
@@ -108,6 +104,7 @@ fn main() -> ExitCode {
         stdio_ipc: args.stdio_ipc,
     };
 
+    ui::install_signal_handlers();
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
 
     if opts.cover_mode == CoverMode::Window {
@@ -174,19 +171,28 @@ fn run_player(
 
     // Start local Unix socket IPC:
     // - Explicit `--ipc <PATH>` is fatal if bind fails.
-    // - Default per-PID socket is best-effort (never prevents audio playback in read-only sandboxes).
+    // - The default per-PID socket never prevents playback (read-only sandboxes, unsafe runtime
+    //   dir): a refusal is reported in one line and playback continues without it.
     let _ipc_server = if opts.no_ipc {
         None
     } else if let Some(explicit) = opts.ipc_socket.clone() {
         match IpcServer::start(Some(explicit), Arc::clone(&shared_state), ipc_tx.clone()) {
             Ok(srv) => Some(srv),
             Err(err) => {
-                eprintln!("plim: {err}");
+                ui::write_warning(&format!("plim: {err}"));
                 return ExitCode::FAILURE;
             }
         }
-    } else if !opts.stdio_ipc {
-        IpcServer::start(None, Arc::clone(&shared_state), ipc_tx.clone()).ok()
+    } else if !opts.stdio_ipc && cfg!(unix) {
+        match IpcServer::start(None, Arc::clone(&shared_state), ipc_tx.clone()) {
+            Ok(srv) => Some(srv),
+            Err(err) => {
+                ui::write_warning(&format!(
+                    "plim: control socket off: {err} (--no-ipc hides this)"
+                ));
+                None
+            }
+        }
     } else {
         None
     };
@@ -246,12 +252,16 @@ fn run_player(
     let mut pending_start = opts.initial_start;
     let mut any_played = false;
     let mut track_count = 0usize;
+    let mut failures_in_a_row = 0usize;
 
     if !opts.stdio_ipc {
         ui::print_app_banner(verbosity);
     }
 
     while let Some(path) = playlist.current().map(Path::to_path_buf) {
+        if ui::pending_shutdown().is_some() {
+            break;
+        }
         if !opts.stdio_ipc
             && track_count > 0
             && verbosity != OutputVerbosity::SuperMinimal
@@ -279,6 +289,7 @@ fn run_player(
         ) {
             Ok(outcome) => {
                 any_played = true;
+                failures_in_a_row = 0;
                 match outcome {
                     TrackOutcome::Finished | TrackOutcome::Next => {
                         if !playlist.advance_next() {
@@ -304,9 +315,11 @@ fn run_player(
             }
             Err(err) => {
                 if !opts.stdio_ipc {
-                    ui::write_warning(&format!("plim: {err}"));
+                    ui::write_warning(&format!("plim: skipping '{}': {err}", ui::file_name(&path)));
                 }
-                if !playlist.advance_next() {
+                // With --loop, a queue where nothing plays would otherwise spin forever.
+                failures_in_a_row += 1;
+                if failures_in_a_row >= playlist.len() || !playlist.advance_next() {
                     break;
                 }
             }
@@ -320,6 +333,9 @@ fn run_player(
     }
     drop(terminal_guard);
 
+    if let Some(shutdown) = ui::pending_shutdown() {
+        return ExitCode::from(shutdown.exit_code());
+    }
     if any_played {
         ExitCode::SUCCESS
     } else {
@@ -354,11 +370,7 @@ fn play_track(
     let mut decoder = TrackDecoder::open(path)?;
     let track_info = decoder.info.clone();
 
-    let need_cover_now = match opts.cover_mode {
-        CoverMode::None => false,
-        CoverMode::Window => true,
-        CoverMode::Terminal => *verbosity == OutputVerbosity::Normal,
-    };
+    let need_cover_now = opts.cover_mode.shows_cover(*verbosity);
     let mut cover_art = if need_cover_now {
         cover::load_cover_art(path, track_info.embedded_cover.as_ref())
     } else {
@@ -410,7 +422,7 @@ fn play_track(
     );
 
     let mut cover_displayed = match opts.cover_mode {
-        CoverMode::Terminal if !opts.stdio_ipc && *verbosity == OutputVerbosity::Normal => cover_art
+        CoverMode::Terminal if need_cover_now => cover_art
             .as_ref()
             .map(cover::terminal::render_inline)
             .unwrap_or(false),
@@ -449,7 +461,7 @@ fn play_track(
     let in_channels = track_info.channels;
     let out_channels = ao_info.channels;
 
-    let decode_thread = thread::spawn(move || {
+    let decode_thread = thread::spawn(move || -> Option<String> {
         decode_loop(
             decoder,
             resampler,
@@ -458,7 +470,7 @@ fn play_track(
             in_channels,
             out_channels,
             ctrl_rx,
-        );
+        )
     });
 
     let short_label = ui::track_short_label(path, &track_info);
@@ -481,6 +493,13 @@ fn play_track(
 
     if outcome.is_none() {
         loop {
+            // A terminating signal, or a panic on any thread (such as the decoder), stops the
+            // player here so the terminal and the socket are restored on the way out.
+            if ui::pending_shutdown().is_some() {
+                outcome = Some(TrackOutcome::Quit);
+                break;
+            }
+
             let is_fg = if let Some(guard) = terminal_guard.as_deref_mut() {
                 let fg = guard.sync_foreground();
                 if fg != was_foreground {
@@ -598,14 +617,12 @@ fn play_track(
                         status.finish(true);
                         ui::print_divider();
 
-                        if next_mode == OutputVerbosity::Normal
-                            && opts.cover_mode == CoverMode::Terminal
+                        if opts.cover_mode == CoverMode::Terminal
+                            && opts.cover_mode.shows_cover(next_mode)
                         {
                             if !cover_loaded {
-                                cover_art = cover::load_cover_art(
-                                    path,
-                                    track_info.embedded_cover.as_ref(),
-                                );
+                                cover_art =
+                                    cover::load_cover_art(path, track_info.embedded_cover.as_ref());
                                 cover_loaded = true;
                             }
                             cover_displayed = cover_art
@@ -630,10 +647,7 @@ fn play_track(
                         }
 
                         status.set_verbosity(next_mode);
-                        status.show_transient(
-                            format!("View: {}", next_mode.label()),
-                            osd_duration,
-                        );
+                        status.show_transient(format!("View: {}", next_mode.label()), osd_duration);
                     }
                 }
                 Ok(Command::ToggleHelp) => {
@@ -701,10 +715,16 @@ fn play_track(
     }
 
     let _ = ctrl_tx.send(DecodeControl::Stop);
-    let _ = decode_thread.join();
+    let decode_error = decode_thread.join().ok().flatten();
     drop(audio_stream);
     if !opts.stdio_ipc {
         status.finish(true);
+        if let Some(err) = decode_error {
+            ui::write_warning(&format!(
+                "plim: '{}' stopped early: {err}",
+                ui::file_name(path)
+            ));
+        }
     }
 
     Ok(outcome.unwrap_or(TrackOutcome::Quit))
@@ -820,9 +840,9 @@ fn handle_ipc_action(
         }
         IpcAction::Load(new_tracks) => {
             let count = new_tracks.len();
-            let _ = env.reply.send(IpcResponse::ok_message(format!(
-                "loaded {count} track(s)"
-            )));
+            let _ = env
+                .reply
+                .send(IpcResponse::ok_message(format!("loaded {count} track(s)")));
             Some(TrackOutcome::Load(new_tracks))
         }
         IpcAction::Stop => {
@@ -840,11 +860,13 @@ fn decode_loop(
     in_channels: usize,
     out_channels: usize,
     ctrl_rx: Receiver<DecodeControl>,
-) {
+) -> Option<String> {
     let mut decoded_buf = Vec::with_capacity(8192);
     let mut mapped_buf = Vec::with_capacity(8192);
     let mut resampled_buf = Vec::with_capacity(8192);
     let mut eof = false;
+    // The error that ended decoding early, reported once the track is over.
+    let mut error = None;
 
     loop {
         if let Some(action) = drain_control(&ctrl_rx) {
@@ -884,7 +906,8 @@ fn decode_loop(
         match decoder.decode_next(&mut decoded_buf) {
             Ok(DecodeEvent::Samples { .. }) => {
                 remap_channels(&decoded_buf, in_channels, out_channels, &mut mapped_buf);
-                if resampler.process(&mapped_buf, &mut resampled_buf).is_err() {
+                if let Err(err) = resampler.process(&mapped_buf, &mut resampled_buf) {
+                    error = Some(err);
                     state.signal_eof();
                     eof = true;
                     continue;
@@ -917,12 +940,14 @@ fn decode_loop(
                 state.signal_eof();
                 eof = true;
             }
-            Err(_) => {
+            Err(err) => {
+                error = Some(err);
                 state.signal_eof();
                 eof = true;
             }
         }
     }
+    error
 }
 
 fn drain_control(ctrl_rx: &Receiver<DecodeControl>) -> Option<DecodeControl> {

@@ -372,12 +372,7 @@ pub fn format_titlebar(
         String::new()
     };
 
-    let pct = duration_secs.filter(|&d| d > 0.0).map(|dur| {
-        let pos = pos_secs.clamp(0.0, dur);
-        ((pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32
-    });
-
-    match pct {
+    match progress(pos_secs, duration_secs).1 {
         Some(p) => format!("{icon} {label}{queue_tag} ({p}%)"),
         None => format!("{icon} {label}{queue_tag}"),
     }
@@ -604,28 +599,28 @@ pub fn format_time(secs: f64) -> String {
     format!("{hours:02}:{mins:02}:{seconds:02}")
 }
 
-/// Format the inline `mpv`-style playback status line (plain text).
-#[cfg(test)]
-pub fn format_status_line(
-    pos_secs: f64,
-    duration_secs: Option<f64>,
-    paused: bool,
-    transient_osd: Option<&str>,
-) -> String {
-    format_status_line_impl(pos_secs, duration_secs, paused, transient_osd, false)
+/// Playback position clamped to the track, and the whole percentage played when the duration
+/// is known.
+pub fn progress(pos_secs: f64, duration_secs: Option<f64>) -> (f64, Option<u32>) {
+    match duration_secs {
+        Some(dur) if dur > 0.0 => {
+            let pos = pos_secs.clamp(0.0, dur);
+            (pos, Some(((pos / dur) * 100.0).round() as u32))
+        }
+        Some(_) => (0.0, None),
+        None => (pos_secs.max(0.0), None),
+    }
 }
 
-fn format_status_line_impl(
+/// Format the inline `mpv`-style playback status line.
+fn format_status_line(
     pos_secs: f64,
     duration_secs: Option<f64>,
     paused: bool,
     transient_osd: Option<&str>,
     styled: bool,
 ) -> String {
-    let pos = match duration_secs {
-        Some(dur) => pos_secs.clamp(0.0, dur.max(0.0)),
-        None => pos_secs.max(0.0),
-    };
+    let (pos, pct) = progress(pos_secs, duration_secs);
 
     let prefix = if paused {
         if styled {
@@ -637,9 +632,8 @@ fn format_status_line_impl(
         String::new()
     };
 
-    let mut line = match duration_secs {
-        Some(dur) if dur > 0.0 => {
-            let pct = ((pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32;
+    let mut line = match (duration_secs, pct) {
+        (Some(dur), Some(pct)) => {
             if styled {
                 format!(
                     "{prefix}{BOLD}A:{RESET} {} {DIM}/{RESET} {} {DIM}({pct}%){RESET}",
@@ -675,31 +669,9 @@ fn format_status_line_impl(
     line
 }
 
-/// Format the single-line super-minimal status line (plain text).
-#[cfg(test)]
-pub fn format_super_minimal_line(
-    track_label: &str,
-    track_idx: usize,
-    total_tracks: usize,
-    pos_secs: f64,
-    duration_secs: Option<f64>,
-    paused: bool,
-    transient_osd: Option<&str>,
-) -> String {
-    format_super_minimal_line_impl(
-        track_label,
-        track_idx,
-        total_tracks,
-        pos_secs,
-        duration_secs,
-        paused,
-        transient_osd,
-        false,
-    )
-}
-
+/// Format the single-line super-minimal status line.
 #[allow(clippy::too_many_arguments)]
-fn format_super_minimal_line_impl(
+fn format_super_minimal_line(
     track_label: &str,
     track_idx: usize,
     total_tracks: usize,
@@ -709,10 +681,7 @@ fn format_super_minimal_line_impl(
     transient_osd: Option<&str>,
     styled: bool,
 ) -> String {
-    let pos = match duration_secs {
-        Some(dur) => pos_secs.clamp(0.0, dur.max(0.0)),
-        None => pos_secs.max(0.0),
-    };
+    let (pos, pct) = progress(pos_secs, duration_secs);
 
     let icon = if styled {
         if paused {
@@ -732,9 +701,8 @@ fn format_super_minimal_line_impl(
         String::new()
     };
 
-    let mut line = match duration_secs {
-        Some(dur) if dur > 0.0 => {
-            let pct = ((pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32;
+    let mut line = match (duration_secs, pct) {
+        (Some(dur), Some(pct)) => {
             if styled {
                 format!(
                     "{icon} {ITALIC}{track_label}{RESET}{DIM}{queue_tag}{RESET}  {} {DIM}/{RESET} {} {DIM}({pct}%){RESET}",
@@ -840,7 +808,7 @@ impl StatusLine {
         let styled = use_ansi_style();
 
         match self.verbosity {
-            OutputVerbosity::SuperMinimal => format_super_minimal_line_impl(
+            OutputVerbosity::SuperMinimal => format_super_minimal_line(
                 &self.track_label,
                 self.track_idx,
                 self.total_tracks,
@@ -851,7 +819,7 @@ impl StatusLine {
                 styled,
             ),
             OutputVerbosity::Normal | OutputVerbosity::Minimal => {
-                format_status_line_impl(pos_secs, duration_secs, paused, osd, styled)
+                format_status_line(pos_secs, duration_secs, paused, osd, styled)
             }
         }
     }
@@ -1056,24 +1024,27 @@ mod tests {
     #[test]
     fn format_status_line_variants() {
         assert_eq!(
-            format_status_line(11.0, Some(300.0), false, None),
+            format_status_line(11.0, Some(300.0), false, None, false),
             "A: 00:00:11 / 00:05:00 (4%)"
         );
         assert_eq!(
-            format_status_line(11.0, Some(300.0), true, None),
+            format_status_line(11.0, Some(300.0), true, None, false),
             "(Paused) A: 00:00:11 / 00:05:00 (4%)"
         );
         assert_eq!(
-            format_status_line(11.0, Some(300.0), false, Some("Volume: 85%")),
+            format_status_line(11.0, Some(300.0), false, Some("Volume: 85%"), false),
             "A: 00:00:11 / 00:05:00 (4%)  Volume: 85%"
         );
-        assert_eq!(format_status_line(11.0, None, false, None), "A: 00:00:11");
+        assert_eq!(
+            format_status_line(11.0, None, false, None, false),
+            "A: 00:00:11"
+        );
     }
 
     #[test]
     fn format_super_minimal_line_variants() {
         assert_eq!(
-            format_super_minimal_line("Artist - Song", 0, 1, 11.0, Some(300.0), false, None),
+            format_super_minimal_line("Artist - Song", 0, 1, 11.0, Some(300.0), false, None, false),
             "▶ Artist - Song  00:00:11 / 00:05:00 (4%)"
         );
         assert_eq!(
@@ -1084,7 +1055,8 @@ mod tests {
                 11.0,
                 Some(300.0),
                 true,
-                Some("Volume: 80%")
+                Some("Volume: 80%"),
+                false
             ),
             "⏸ Artist - Song [2/10]  00:00:11 / 00:05:00 (4%)  Volume: 80%"
         );

@@ -252,15 +252,7 @@ impl SharedPlayerState {
             None => (0.0, false, self.fallback_muted, self.fallback_volume),
         };
 
-        let clamped_pos = match self.duration_secs {
-            Some(dur) => pos.clamp(0.0, dur.max(0.0)),
-            None => pos.max(0.0),
-        };
-
-        let percent = self
-            .duration_secs
-            .filter(|&d| d > 0.0)
-            .map(|dur| ((clamped_pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32);
+        let (clamped_pos, percent) = crate::ui::progress(pos, self.duration_secs);
 
         StatusSnapshot {
             pid: self.pid,
@@ -324,6 +316,11 @@ pub fn detect_hostname() -> String {
         .unwrap_or_else(|_| "localhost".to_string())
 }
 
+/// Whether a queue entry is a URL (`scheme://...`) rather than a local path.
+fn is_url(raw: &str) -> bool {
+    raw.contains("://")
+}
+
 /// Validate local-only paths received over IPC before resolving them.
 pub fn validate_local_paths(raw_paths: &[String]) -> Result<Vec<PathBuf>, String> {
     if raw_paths.is_empty() {
@@ -337,8 +334,7 @@ pub fn validate_local_paths(raw_paths: &[String]) -> Result<Vec<PathBuf>, String
         if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
             return Err("path contains invalid control characters".to_string());
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("://") {
+        if is_url(trimmed) {
             return Err(format!(
                 "remote URLs are not supported; local paths only: '{raw}'"
             ));
@@ -947,7 +943,7 @@ fn normalize_client_paths(raw_paths: &[String]) -> Vec<String> {
         .iter()
         .map(|raw| {
             let p = Path::new(raw);
-            if p.is_absolute() || raw.contains("://") {
+            if p.is_absolute() || is_url(raw) {
                 return raw.clone();
             }
             if let Some(base) = &cwd {

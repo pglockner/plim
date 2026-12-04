@@ -253,7 +253,7 @@ fn map_winit_key(event: &KeyEvent, modifiers: ModifiersState) -> Option<Command>
         Key::Named(NamedKey::ArrowDown) => Some(Command::Seek(-60.0)),
         Key::Named(NamedKey::ArrowUp) => Some(Command::Seek(60.0)),
         Key::Named(NamedKey::Enter) => Some(Command::NextTrack),
-        Key::Named(NamedKey::Escape) => Some(Command::Quit),
+        Key::Named(NamedKey::Escape) => Some(Command::Escape),
         Key::Character(s) => match s.as_str() {
             " " | "p" | "P" => Some(Command::TogglePause),
             "9" | "-" | "_" => Some(Command::VolumeDelta(-VOLUME_STEP)),
@@ -262,6 +262,7 @@ fn map_winit_key(event: &KeyEvent, modifiers: ModifiersState) -> Option<Command>
             "<" | "," => Some(Command::PrevTrack),
             ">" | "." => Some(Command::NextTrack),
             "v" | "V" => Some(Command::CycleView),
+            "?" => Some(Command::ToggleHelp),
             "q" | "Q" => Some(Command::Quit),
             _ => None,
         },

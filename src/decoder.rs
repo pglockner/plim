@@ -109,8 +109,7 @@ pub struct TrackDecoder {
 
 impl TrackDecoder {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let file =
-            File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+        let file = File::open(path).map_err(|e| format!("cannot open: {e}"))?;
         let file_size = file.metadata().ok().map(|m| m.len());
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -124,16 +123,11 @@ impl TrackDecoder {
 
         let mut format = symphonia::default::get_probe()
             .probe(&hint, mss, fmt_opts, meta_opts)
-            .map_err(|e| {
-                format!(
-                    "unsupported or unreadable audio file '{}': {e}",
-                    path.display()
-                )
-            })?;
+            .map_err(|e| format!("unsupported or unreadable audio: {e}"))?;
 
         let track = format
             .default_track(TrackType::Audio)
-            .ok_or_else(|| format!("no audio track found in '{}'", path.display()))?;
+            .ok_or_else(|| "no audio track found".to_string())?;
 
         let track_id = track.id;
         let time_base = track.time_base;
@@ -143,7 +137,7 @@ impl TrackDecoder {
             .codec_params
             .as_ref()
             .and_then(|p| p.audio())
-            .ok_or_else(|| format!("missing audio codec parameters in '{}'", path.display()))?
+            .ok_or_else(|| "missing audio codec parameters".to_string())?
             .clone();
 
         // Extract tags and visuals across all metadata revisions, prioritizing rich formats
@@ -181,12 +175,11 @@ impl TrackDecoder {
 
         let sample_rate = codec_params
             .sample_rate
-            .ok_or_else(|| format!("unknown sample rate in '{}'", path.display()))?;
+            .ok_or_else(|| "unknown sample rate".to_string())?;
         // A crafted header can claim any rate; the resampler sizes its buffers from it.
         if !(1..=MAX_SAMPLE_RATE).contains(&sample_rate) {
             return Err(format!(
-                "unsupported sample rate {sample_rate} Hz in '{}' (max {MAX_SAMPLE_RATE} Hz)",
-                path.display()
+                "unsupported sample rate {sample_rate} Hz (max {MAX_SAMPLE_RATE} Hz)"
             ));
         }
 
@@ -230,7 +223,7 @@ impl TrackDecoder {
 
         let decoder = codec_registry()
             .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
-            .map_err(|e| format!("failed to initialize decoder for '{}': {e}", path.display()))?;
+            .map_err(|e| format!("cannot initialize decoder: {e}"))?;
 
         let info = TrackInfo {
             codec_name,

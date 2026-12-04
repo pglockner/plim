@@ -252,6 +252,7 @@ fn run_player(
     let mut pending_start = opts.initial_start;
     let mut any_played = false;
     let mut track_count = 0usize;
+    let mut failures_in_a_row = 0usize;
 
     if !opts.stdio_ipc {
         ui::print_app_banner(verbosity);
@@ -288,6 +289,7 @@ fn run_player(
         ) {
             Ok(outcome) => {
                 any_played = true;
+                failures_in_a_row = 0;
                 match outcome {
                     TrackOutcome::Finished | TrackOutcome::Next => {
                         if !playlist.advance_next() {
@@ -313,9 +315,11 @@ fn run_player(
             }
             Err(err) => {
                 if !opts.stdio_ipc {
-                    ui::write_warning(&format!("plim: {err}"));
+                    ui::write_warning(&format!("plim: skipping '{}': {err}", ui::file_name(&path)));
                 }
-                if !playlist.advance_next() {
+                // With --loop, a queue where nothing plays would otherwise spin forever.
+                failures_in_a_row += 1;
+                if failures_in_a_row >= playlist.len() || !playlist.advance_next() {
                     break;
                 }
             }
@@ -457,7 +461,7 @@ fn play_track(
     let in_channels = track_info.channels;
     let out_channels = ao_info.channels;
 
-    let decode_thread = thread::spawn(move || {
+    let decode_thread = thread::spawn(move || -> Option<String> {
         decode_loop(
             decoder,
             resampler,
@@ -466,7 +470,7 @@ fn play_track(
             in_channels,
             out_channels,
             ctrl_rx,
-        );
+        )
     });
 
     let short_label = ui::track_short_label(path, &track_info);
@@ -711,10 +715,16 @@ fn play_track(
     }
 
     let _ = ctrl_tx.send(DecodeControl::Stop);
-    let _ = decode_thread.join();
+    let decode_error = decode_thread.join().ok().flatten();
     drop(audio_stream);
     if !opts.stdio_ipc {
         status.finish(true);
+        if let Some(err) = decode_error {
+            ui::write_warning(&format!(
+                "plim: '{}' stopped early: {err}",
+                ui::file_name(path)
+            ));
+        }
     }
 
     Ok(outcome.unwrap_or(TrackOutcome::Quit))
@@ -850,11 +860,13 @@ fn decode_loop(
     in_channels: usize,
     out_channels: usize,
     ctrl_rx: Receiver<DecodeControl>,
-) {
+) -> Option<String> {
     let mut decoded_buf = Vec::with_capacity(8192);
     let mut mapped_buf = Vec::with_capacity(8192);
     let mut resampled_buf = Vec::with_capacity(8192);
     let mut eof = false;
+    // The error that ended decoding early, reported once the track is over.
+    let mut error = None;
 
     loop {
         if let Some(action) = drain_control(&ctrl_rx) {
@@ -894,7 +906,8 @@ fn decode_loop(
         match decoder.decode_next(&mut decoded_buf) {
             Ok(DecodeEvent::Samples { .. }) => {
                 remap_channels(&decoded_buf, in_channels, out_channels, &mut mapped_buf);
-                if resampler.process(&mapped_buf, &mut resampled_buf).is_err() {
+                if let Err(err) = resampler.process(&mapped_buf, &mut resampled_buf) {
+                    error = Some(err);
                     state.signal_eof();
                     eof = true;
                     continue;
@@ -927,12 +940,14 @@ fn decode_loop(
                 state.signal_eof();
                 eof = true;
             }
-            Err(_) => {
+            Err(err) => {
+                error = Some(err);
                 state.signal_eof();
                 eof = true;
             }
         }
     }
+    error
 }
 
 fn drain_control(ctrl_rx: &Receiver<DecodeControl>) -> Option<DecodeControl> {

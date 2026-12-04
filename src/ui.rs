@@ -329,6 +329,12 @@ fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 }
 
 /// The file stem (or name) shown when a track has no title tag, sanitized for the terminal.
+/// The file name (with extension), safe to print.
+pub fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    sanitize(&name.to_string_lossy())
+}
+
 fn file_label(path: &Path) -> String {
     let name = path
         .file_stem()

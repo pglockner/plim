@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -102,11 +102,75 @@ pub fn raise_sigtstp() {
 #[cfg(not(unix))]
 pub fn raise_sigtstp() {}
 
-/// Install a panic hook that always restores terminal raw mode, title, and IPC socket cleanup.
+/// Why the player must stop on its own: 0 while running, `SHUTDOWN_PANIC` after a thread
+/// panicked, otherwise the number of the terminating signal that arrived.
+static SHUTDOWN: AtomicI32 = AtomicI32::new(0);
+const SHUTDOWN_PANIC: i32 = -1;
+
+/// A request to stop playback that did not come from the user's keys or IPC.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Shutdown {
+    Signal(i32),
+    Panic,
+}
+
+impl Shutdown {
+    /// Shell convention: 128 + signal number; 101 (Rust's panic code) after a panic.
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Signal(sig) => u8::try_from(128 + sig).unwrap_or(1),
+            Self::Panic => 101,
+        }
+    }
+}
+
+/// Returns the pending shutdown, if a signal or a panic asked the player to stop.
+pub fn pending_shutdown() -> Option<Shutdown> {
+    match SHUTDOWN.load(Ordering::SeqCst) {
+        0 => None,
+        SHUTDOWN_PANIC => Some(Shutdown::Panic),
+        sig => Some(Shutdown::Signal(sig)),
+    }
+}
+
+/// Turn SIGINT, SIGTERM and SIGHUP into a clean shutdown: the player loop sees the request,
+/// leaves raw mode and removes its socket. A second signal falls back to the default action.
+#[cfg(unix)]
+pub fn install_signal_handlers() {
+    extern "C" fn on_signal(sig: libc::c_int) {
+        // Only async-signal-safe work here: an atomic store, or `signal` + `raise`.
+        if SHUTDOWN
+            .compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // SAFETY: both calls are async-signal-safe and only reset/re-raise this signal.
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+        }
+    }
+
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only touches an atomic and async-signal-safe libc calls.
+        unsafe {
+            libc::signal(sig, handler);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn install_signal_handlers() {}
+
+/// Install a panic hook that always restores terminal raw mode, title, and IPC socket cleanup,
+/// and asks the player loop to stop (a panic on any thread leaves the player unusable).
 pub fn install_panic_hook() {
     PANIC_HOOK_INSTALLED.call_once(|| {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            let _ =
+                SHUTDOWN.compare_exchange(0, SHUTDOWN_PANIC, Ordering::SeqCst, Ordering::SeqCst);
             crate::ipc::cleanup_registered_socket();
             if TITLE_PUSHED.swap(false, Ordering::SeqCst) {
                 let _ = io::stdout().write_all(b"\x1b[23;0t");

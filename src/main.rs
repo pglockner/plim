@@ -108,6 +108,7 @@ fn main() -> ExitCode {
         stdio_ipc: args.stdio_ipc,
     };
 
+    ui::install_signal_handlers();
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
 
     if opts.cover_mode == CoverMode::Window {
@@ -252,6 +253,9 @@ fn run_player(
     }
 
     while let Some(path) = playlist.current().map(Path::to_path_buf) {
+        if ui::pending_shutdown().is_some() {
+            break;
+        }
         if !opts.stdio_ipc
             && track_count > 0
             && verbosity != OutputVerbosity::SuperMinimal
@@ -320,6 +324,9 @@ fn run_player(
     }
     drop(terminal_guard);
 
+    if let Some(shutdown) = ui::pending_shutdown() {
+        return ExitCode::from(shutdown.exit_code());
+    }
     if any_played {
         ExitCode::SUCCESS
     } else {
@@ -483,6 +490,13 @@ fn play_track(
 
     if outcome.is_none() {
         loop {
+            // A terminating signal, or a panic on any thread (such as the decoder), stops the
+            // player here so the terminal and the socket are restored on the way out.
+            if ui::pending_shutdown().is_some() {
+                outcome = Some(TrackOutcome::Quit);
+                break;
+            }
+
             let is_fg = if let Some(guard) = terminal_guard.as_deref_mut() {
                 let fg = guard.sync_foreground();
                 if fg != was_foreground {

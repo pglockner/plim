@@ -20,7 +20,7 @@ Play local audio like `mpv` — with no FFmpeg, no TUI, and no background daemon
 ## Why `plim`?
 
 - **Purpose-built to just play files:** There are plenty of command-line music players, but very few built strictly to play a file or list of files—no music library database, no TUI/GUI chrome, no visualizers, and no background daemon by design.
-- **Consistent interface across platforms:** The same single binary, CLI flags, inline output, and keybindings across macOS, Linux, and Windows (unlike OS-specific tools like `afplay` or `aplay`).
+- **Consistent interface across platforms:** The same single binary, CLI flags, inline output, and keybindings across macOS, Linux, and Windows (unlike OS-specific tools like `afplay` or `aplay`). `Ctrl+Z`, `plim ctl` and `--ipc` are macOS and Linux only; `--stdio-ipc` works everywhere.
 - **Clean inline output, never a TUI:** Never enters the alternate screen buffer or hijacks scrollback. Choose between full `mpv`-style output, `--minimal` (`-q`), or single-line `--super-minimal` (`-Q`).
 - **Single self-contained binary:** 100% pure-Rust decoding (`symphonia` + `symphonia-opus`) with **zero FFmpeg, GStreamer, VLC, or external C codec libraries**.
 - **Native album art:** Inline terminal graphics for Kitty, Ghostty, iTerm2, WezTerm, Konsole, and Sixel terminals—or a lightweight draggable borderless window via `--cover=window` (CPU-rendered, zero GPU stack).
@@ -100,7 +100,7 @@ Directories are scanned recursively and played in natural order (`2 - Track.flac
 
 ## Keyboard Controls
 
-Works identically whether your terminal or the `--cover=window` cover window has focus:
+The same keys work whether your terminal or the `--cover=window` cover window has focus, except `Ctrl+Z` (terminal only, macOS and Linux):
 
 | Key | Action |
 | --- | --- |
@@ -124,7 +124,7 @@ Decoded in 100% pure Rust (with automatic FFT resampling when the track sample r
 
 - **Codecs:** MP3 (MP1/MP2/MP3), FLAC, Vorbis, Opus, AAC, ALAC, PCM, ADPCM
 - **Containers:** MP3, FLAC, Ogg/Opus, MP4/M4A, WAV, AIFF, Matroska/WebM (MKV/MKA/WebM), CAF
-- **Metadata & Artwork:** ID3v1/v2, Vorbis Comments, APE, MP4 atoms, embedded `Visual` frames, and directory fallback (`cover.*` / `folder.*`)
+- **Metadata & Artwork:** ID3v1/v2, Vorbis Comments, APE, MP4 atoms, embedded `Visual` frames, and directory fallback (`cover.*` / `folder.*` / `front.*` / `album.*`)
 
 ## Control API (`plim ctl`, JSON IPC & `--stdio-ipc`)
 
@@ -132,23 +132,23 @@ Decoded in 100% pure Rust (with automatic FFT resampling when the track sample r
 
 ### CLI Control (`plim ctl`)
 
-On macOS and Linux, every `plim` instance listens on a user-private per-PID Unix socket (`0700` dir / `0600` socket under `$XDG_RUNTIME_DIR/plim/` or `$TMPDIR/plim/`). Multiple concurrent instances never collide, stale sockets are pruned automatically, and `--no-ipc` disables IPC completely.
+On macOS and Linux, every `plim` instance listens on a user-private per-PID Unix socket (`0600` socket in a `0700` dir: the first usable of `$XDG_RUNTIME_DIR/plim/`, `$TMPDIR/plim/`, `/tmp/plim-<uid>/`). Multiple concurrent instances never collide, stale sockets are pruned automatically, and `--no-ipc` disables IPC completely. If that dir is not private, `plim` says so in one line and plays without a socket.
 
 ```bash
 plim album/ &                 # start playing in the background
-plim ctl list                 # list all active local plim instances (JSON)
+plim ctl list                 # list instances on default sockets (JSON)
 plim ctl status               # inspect track, position, volume, audio device & ssh_session
 plim ctl pause                # pause playback (also: resume, toggle, stop)
 plim ctl seek +30             # relative (+30, -15, +1:00) or absolute (90, 1:30)
 plim ctl volume 80            # set (0-150) or adjust (+10, -10)
 plim ctl mute                 # toggle mute (or: mute on / mute off)
-plim ctl next                 # next track (also: prev, jump <index>)
+plim ctl next                 # next track (also: prev, jump <index>, 0-based)
 plim ctl queue                # list current queue as JSON
 plim ctl append bonus.flac    # append local files/dirs to the live queue
 plim ctl load other_album/    # replace the queue and start playing immediately
 ```
 
-Use `--pid <PID>` or `--socket <PATH>` to target a specific instance when multiple `plim` processes are running.
+Use `--pid <PID>` or `--socket <PATH>` to target a specific instance when multiple `plim` processes are running; an instance started with `--ipc <PATH>` is reached only with `--socket`. The `--ipc` socket's directory must already be private (`0700`, yours, not a symlink).
 
 ### Embedded Child-Process Mode (`--stdio-ipc`)
 
@@ -166,7 +166,7 @@ For parent applications or MCP servers on **macOS, Linux, or Windows**, launch `
 ### Security & Remote-Playback Awareness
 
 - **Strictly local-only:** Never binds a TCP port. Unix sockets are created `0600` inside a verified `0700` user-owned directory (symlinks rejected), request lines are capped at 64 KiB, concurrent clients are capped at 16, and `append`/`load` accept local filesystem paths only (no URLs).
-- **Remote-host visibility:** `status` always includes `pid`, `hostname`, `audio_backend`, `audio_device`, and `ssh_session` so wrappers and AI agents know which machine and output device will actually play audio. If intentional remote control is desired, forward the Unix socket over SSH (`ssh -L`).
+- **Remote-host visibility:** `status` includes `pid`, `hostname`, `audio_backend` and `audio_device` (both empty until the audio device opens), and `ssh_session` so wrappers and AI agents know which machine and output device will actually play audio. If intentional remote control is desired, forward the Unix socket over SSH (`ssh -L`).
 
 ## License
 

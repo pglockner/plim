@@ -502,7 +502,7 @@ pub fn spawn_stdio_ipc(
 #[cfg(unix)]
 mod unix_ipc {
     use super::*;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
 
     pub struct IpcServer {
@@ -519,13 +519,11 @@ mod unix_ipc {
         ) -> Result<Self, String> {
             let socket_path = match explicit_path {
                 Some(path) => {
-                    if let Some(parent) = path.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            format!("failed to create socket dir '{}': {e}", parent.display())
-                        })?;
-                    }
+                    let parent = match path.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => p,
+                        _ => Path::new("."),
+                    };
+                    prepare_private_dir(parent)?;
                     path
                 }
                 None => default_socket_path()?,
@@ -540,25 +538,22 @@ mod unix_ipc {
                 ));
             }
 
-            // Refuse to clobber a live instance; clean up stale socket files from crashed runs.
+            // Refuse to clobber a live instance or anything that is not a socket; clean up
+            // stale sockets from crashed runs.
             if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
-                if meta.file_type().is_symlink() {
+                if !meta.file_type().is_socket() {
                     return Err(format!(
-                        "refusing to bind IPC socket over symlink '{}'",
+                        "refusing to replace '{}': it exists and is not a socket",
                         socket_path.display()
                     ));
                 }
-                match UnixStream::connect(&socket_path) {
-                    Ok(_) => {
-                        return Err(format!(
-                            "another plim instance is already listening on '{}'",
-                            socket_path.display()
-                        ));
-                    }
-                    Err(_) => {
-                        let _ = std::fs::remove_file(&socket_path);
-                    }
+                if UnixStream::connect(&socket_path).is_ok() {
+                    return Err(format!(
+                        "another plim instance is already listening on '{}'",
+                        socket_path.display()
+                    ));
                 }
+                remove_stale_socket(&socket_path);
             }
 
             let listener = UnixListener::bind(&socket_path).map_err(|e| {
@@ -566,7 +561,16 @@ mod unix_ipc {
             })?;
 
             // Restrict socket permissions strictly to the owning user (0600).
-            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+            if let Err(e) =
+                std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+            {
+                drop(listener);
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(format!(
+                    "failed to restrict IPC socket '{}': {e}",
+                    socket_path.display()
+                ));
+            }
             listener
                 .set_nonblocking(true)
                 .map_err(|e| format!("failed to configure IPC listener: {e}"))?;
@@ -614,11 +618,6 @@ mod unix_ipc {
                 stop,
                 handle: Some(handle),
             })
-        }
-
-        #[cfg(test)]
-        pub fn socket_path(&self) -> &Path {
-            &self.socket_path
         }
     }
 
@@ -685,70 +684,70 @@ mod unix_ipc {
         }
     }
 
-    /// Resolve and verify a strictly user-private `0700` runtime directory for per-PID sockets.
+    /// Resolve the runtime directory for per-PID sockets: `$XDG_RUNTIME_DIR/plim`, else
+    /// `$TMPDIR/plim`, else `/tmp/plim-<uid>` (a candidate is skipped only when its variable is
+    /// unset or the socket path would be too long). The chosen directory must pass
+    /// `prepare_private_dir`; if it does not, this fails rather than trying the next one.
     pub fn ensure_secure_runtime_dir() -> Result<PathBuf, String> {
         let uid = unsafe { libc::geteuid() };
-        let mut candidates = Vec::new();
-
-        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
-            && !xdg.is_empty()
-        {
-            candidates.push(PathBuf::from(xdg).join("plim"));
-        }
-        if let Some(tmp) = std::env::var_os("TMPDIR")
-            && !tmp.is_empty()
-        {
-            candidates.push(PathBuf::from(tmp).join("plim"));
-        }
-        candidates.push(PathBuf::from(format!("/tmp/plim-{uid}")));
-
-        let mut last_err = String::from("no suitable runtime directory found");
-        for dir in candidates {
-            // Check path length headroom for `/plim-4294967295.sock` (~22 bytes).
-            if dir.as_os_str().len() + 22 > MAX_UNIX_SOCKET_PATH_LEN {
-                continue;
-            }
-            match prepare_private_dir(&dir, uid) {
-                Ok(()) => return Ok(dir),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
+        let from_env = |var: &str| {
+            std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map(|v| PathBuf::from(v).join("plim"))
+        };
+        let dir = [from_env("XDG_RUNTIME_DIR"), from_env("TMPDIR")]
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(PathBuf::from(format!("/tmp/plim-{uid}"))))
+            // Leave room for `/plim-4294967295.sock` (22 bytes).
+            .find(|dir| dir.as_os_str().len() + 22 <= MAX_UNIX_SOCKET_PATH_LEN)
+            .ok_or("no runtime directory short enough for a socket path")?;
+        prepare_private_dir(&dir)?;
+        Ok(dir)
     }
 
-    fn prepare_private_dir(dir: &Path, expected_uid: u32) -> Result<(), String> {
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(format!(
-                        "refusing to use unsafe IPC runtime path '{}'",
-                        dir.display()
-                    ));
-                }
-                if meta.uid() != expected_uid {
-                    return Err(format!(
-                        "IPC runtime dir '{}' is not owned by current user",
-                        dir.display()
-                    ));
-                }
-                if (meta.mode() & 0o077) != 0 {
-                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
-                        |e| format!("failed to secure IPC dir '{}': {e}", dir.display()),
-                    )?;
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(dir)
-                    .map_err(|e| format!("failed to create IPC dir '{}': {e}", dir.display()))?;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("failed to chmod IPC dir '{}': {e}", dir.display()))?;
-                Ok(())
-            }
-            Err(e) => Err(format!(
-                "failed to inspect IPC dir '{}': {e}",
-                dir.display()
-            )),
+    /// Create `dir` (mode `0700`) if missing, then verify it is a real directory (not a
+    /// symlink), owned by the current user, with no group or other permissions.
+    pub(super) fn prepare_private_dir(dir: &Path) -> Result<(), String> {
+        let shown = dir.display();
+        match std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+        {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("failed to create socket dir '{shown}': {e}")),
+        }
+
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("failed to inspect socket dir '{shown}': {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "refusing socket dir '{shown}': not a directory (symlinks are refused)"
+            ));
+        }
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(format!(
+                "refusing socket dir '{shown}': owned by another user"
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(format!(
+                "refusing socket dir '{shown}': mode {:o} lets other users in (it must be 700; \
+                 fix it with: chmod 700 '{shown}')",
+                meta.mode() & 0o777
+            ));
+        }
+        Ok(())
+    }
+
+    /// Remove `path` only if it is a socket (one nobody answered on). Anything else that
+    /// happens to sit there is left alone. Returns whether a socket was removed.
+    fn remove_stale_socket(path: &Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path).is_ok(),
+            _ => false,
         }
     }
 
@@ -779,8 +778,7 @@ mod unix_ipc {
         req: &IpcRequest,
     ) -> Result<IpcResponse, String> {
         let mut stream = UnixStream::connect(socket_path).map_err(|e| {
-            if e.kind() == io::ErrorKind::ConnectionRefused {
-                let _ = std::fs::remove_file(socket_path);
+            if e.kind() == io::ErrorKind::ConnectionRefused && remove_stale_socket(socket_path) {
                 format!("stale plim socket cleaned up: '{}'", socket_path.display())
             } else {
                 format!(
@@ -885,7 +883,7 @@ mod unix_ipc {
                 }
                 Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                     // Clean up stale socket from a crashed/killed process.
-                    let _ = std::fs::remove_file(&sock);
+                    remove_stale_socket(&sock);
                 }
                 Err(_) => {}
             }
@@ -915,7 +913,7 @@ mod unix_ipc {
             match UnixStream::connect(&sock) {
                 Ok(_) => return Ok(sock),
                 Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                    let _ = std::fs::remove_file(&sock);
+                    remove_stale_socket(&sock);
                 }
                 Err(_) => {}
             }
@@ -1112,22 +1110,82 @@ mod tests {
         );
     }
 
+    /// A fresh `0700` directory under the system temp dir, unique to this test process.
     #[cfg(unix)]
-    #[test]
-    fn unix_socket_server_client_roundtrip_and_cleanup() {
-        let sock_path = PathBuf::from(format!("/tmp/plim_ipc_test_{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&sock_path);
+    fn private_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("plim_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        unix_ipc::prepare_private_dir(&dir).expect("create private test dir");
+        dir
+    }
 
-        let shared = Arc::new(RwLock::new(SharedPlayerState::new(
+    #[cfg(unix)]
+    fn test_shared_state() -> Arc<RwLock<SharedPlayerState>> {
+        Arc::new(RwLock::new(SharedPlayerState::new(
             100,
             false,
             vec![PathBuf::from("test.wav")],
-        )));
+        )))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_socket_path_never_replaces_a_regular_file() {
+        let dir = private_test_dir("notsock");
+        let victim = dir.join("victim.sock");
+        std::fs::write(&victim, b"precious data").unwrap();
+        let (tx, _rx) = mpsc::channel::<IpcEnvelope>();
+
+        assert!(IpcServer::start(Some(victim.clone()), test_shared_state(), tx).is_err());
+        // A refused connect (ENOTSOCK on macOS, ECONNREFUSED on Linux) must not delete it either.
+        assert!(unix_ipc::send_request_to_socket(&victim, &IpcRequest::Status).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious data");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_dirs_must_be_private_real_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = private_test_dir("dirs");
+        let (tx, _rx) = mpsc::channel::<IpcEnvelope>();
+
+        // Missing directories are created 0700.
+        let fresh = dir.join("fresh");
+        unix_ipc::prepare_private_dir(&fresh).unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        // An existing group/world-accessible directory is refused, not silently chmod'ed.
+        let loose = dir.join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unix_ipc::prepare_private_dir(&loose).is_err());
+        assert!(IpcServer::start(Some(loose.join("s.sock")), test_shared_state(), tx).is_err());
+        let mode = std::fs::metadata(&loose).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+
+        // A symlink to a private directory is refused.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&fresh, &link).unwrap();
+        assert!(unix_ipc::prepare_private_dir(&link).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_server_client_roundtrip_and_cleanup() {
+        let dir = private_test_dir("roundtrip");
+        let sock_path = dir.join("s.sock");
+        let shared = test_shared_state();
         let (tx, rx) = mpsc::channel::<IpcEnvelope>();
 
         let server = IpcServer::start(Some(sock_path.clone()), Arc::clone(&shared), tx)
             .expect("start unix IPC server");
-        assert!(server.socket_path().exists());
+        assert!(sock_path.exists());
 
         // Spawn tiny mock player responder for mutating command
         let responder = thread::spawn(move || {
@@ -1150,5 +1208,6 @@ mod tests {
         responder.join().unwrap();
         drop(server);
         assert!(!sock_path.exists(), "socket should be unlinked on drop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

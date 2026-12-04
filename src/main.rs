@@ -175,7 +175,8 @@ fn run_player(
 
     // Start local Unix socket IPC:
     // - Explicit `--ipc <PATH>` is fatal if bind fails.
-    // - Default per-PID socket is best-effort (never prevents audio playback in read-only sandboxes).
+    // - The default per-PID socket never prevents playback (read-only sandboxes, unsafe runtime
+    //   dir): a refusal is reported in one line and playback continues without it.
     let _ipc_server = if opts.no_ipc {
         None
     } else if let Some(explicit) = opts.ipc_socket.clone() {
@@ -186,8 +187,16 @@ fn run_player(
                 return ExitCode::FAILURE;
             }
         }
-    } else if !opts.stdio_ipc {
-        IpcServer::start(None, Arc::clone(&shared_state), ipc_tx.clone()).ok()
+    } else if !opts.stdio_ipc && cfg!(unix) {
+        match IpcServer::start(None, Arc::clone(&shared_state), ipc_tx.clone()) {
+            Ok(srv) => Some(srv),
+            Err(err) => {
+                ui::write_warning(&format!(
+                    "plim: control socket off: {err} (--no-ipc hides this)"
+                ));
+                None
+            }
+        }
     } else {
         None
     };

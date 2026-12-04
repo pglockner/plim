@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 /// Supported audio file extensions when scanning directories or globs.
 const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "ogg", "oga", "opus", "m4a", "mp4", "aac", "alac", "wav", "wave", "aiff",
-    "aif", "aifc", "mkv", "mka", "webm", "caf", "mp2", "mp1",
+    "mp3", "flac", "ogg", "oga", "opus", "m4a", "mp4", "aac", "alac", "wav", "wave", "aiff", "aif",
+    "aifc", "mkv", "mka", "webm", "caf", "mp2", "mp1",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -372,10 +372,15 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             let trim_a = num_a.trim_start_matches('0');
             let trim_b = num_b.trim_start_matches('0');
 
-            match trim_a.len().cmp(&trim_b.len()).then_with(|| trim_a.cmp(trim_b)) {
+            match trim_a
+                .len()
+                .cmp(&trim_b.len())
+                .then_with(|| trim_a.cmp(trim_b))
+            {
                 Ordering::Equal => {
                     // Preserve deterministic ordering for differing leading zeros (e.g. "01" vs "1").
-                    if let ord @ (Ordering::Less | Ordering::Greater) = num_a.len().cmp(&num_b.len())
+                    if let ord @ (Ordering::Less | Ordering::Greater) =
+                        num_a.len().cmp(&num_b.len())
                     {
                         return ord;
                     }
@@ -785,11 +790,14 @@ mod tests {
             }))
         ));
 
-        let seek_neg = Args::try_parse_from(["plim", "ctl", "--pid", "4242", "seek", "-15"]).unwrap();
+        let seek_neg =
+            Args::try_parse_from(["plim", "ctl", "--pid", "4242", "seek", "-15"]).unwrap();
         match seek_neg.command {
             Some(TopCommand::Ctl(ctl)) => {
                 assert_eq!(ctl.pid, Some(4242));
-                assert!(matches!(ctl.action, CtlAction::Seek { target: SeekSpec::Delta(d) } if (d + 15.0).abs() < 1e-6));
+                assert!(
+                    matches!(ctl.action, CtlAction::Seek { target: SeekSpec::Delta(d) } if (d + 15.0).abs() < 1e-6)
+                );
             }
             _ => panic!("expected ctl seek"),
         }

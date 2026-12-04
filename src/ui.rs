@@ -203,7 +203,9 @@ pub fn print_divider() {
         return;
     }
     if use_ansi_style() {
-        write_line(&format!("{DIM}────────────────────────────────────────{RESET}"));
+        write_line(&format!(
+            "{DIM}────────────────────────────────────────{RESET}"
+        ));
     } else {
         write_line("----------------------------------------");
     }
@@ -266,10 +268,7 @@ pub fn set_terminal_title(title: &str) {
     if !stdout_supports_ansi() || !is_foreground_tty() {
         return;
     }
-    let clean: String = title
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let clean: String = title.chars().filter(|c| !c.is_control()).collect();
     let mut out = io::stdout().lock();
     let _ = write!(out, "\x1b]0;{clean}\x07");
     let _ = out.flush();
@@ -335,7 +334,9 @@ pub fn format_track_title_line(
             Some(a) => format!(
                 "{CYAN}♪{RESET}  {ITALIC}{a}{RESET} {DIM}-{RESET} {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}"
             ),
-            None => format!("{CYAN}♪{RESET}  {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}"),
+            None => {
+                format!("{CYAN}♪{RESET}  {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}")
+            }
         }
     } else {
         match artist {
@@ -432,7 +433,10 @@ pub fn print_track_header(
         ),
     };
     if styled {
-        let _ = write!(out, "{CYAN}●{RESET} {BOLD}Audio{RESET}  {DIM}{audio_detail}{RESET}\r\n");
+        let _ = write!(
+            out,
+            "{CYAN}●{RESET} {BOLD}Audio{RESET}  {DIM}{audio_detail}{RESET}\r\n"
+        );
     } else {
         let _ = write!(out, "● Audio  {audio_detail}\r\n");
     }
@@ -844,11 +848,7 @@ impl StatusLine {
                 "\r\n──────────────── Press ? or Esc to dismiss ──────────────\x1b[K"
             );
         }
-        let _ = write!(
-            out,
-            "\x1b[{HELP_LINE_COUNT}A\r{}\x1b[K",
-            self.last_rendered
-        );
+        let _ = write!(out, "\x1b[{HELP_LINE_COUNT}A\r{}\x1b[K", self.last_rendered);
         let _ = out.flush();
         self.help_visible = true;
     }
@@ -1099,25 +1099,82 @@ mod tests {
     #[test]
     fn keybindings_map_correctly() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        assert_eq!(map_crossterm_key(key(KeyCode::Char(' '))), Some(Command::TogglePause));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('p'))), Some(Command::TogglePause));
-        assert_eq!(map_crossterm_key(key(KeyCode::Left)), Some(Command::Seek(-5.0)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Right)), Some(Command::Seek(5.0)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Down)), Some(Command::Seek(-60.0)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Up)), Some(Command::Seek(60.0)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('9'))), Some(Command::VolumeDelta(-5)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('0'))), Some(Command::VolumeDelta(5)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('-'))), Some(Command::VolumeDelta(-5)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('+'))), Some(Command::VolumeDelta(5)));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('m'))), Some(Command::ToggleMute));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('<'))), Some(Command::PrevTrack));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char(','))), Some(Command::PrevTrack));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('>'))), Some(Command::NextTrack));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('.'))), Some(Command::NextTrack));
-        assert_eq!(map_crossterm_key(key(KeyCode::Enter)), Some(Command::NextTrack));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('v'))), Some(Command::CycleView));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('?'))), Some(Command::ToggleHelp));
-        assert_eq!(map_crossterm_key(key(KeyCode::Char('q'))), Some(Command::Quit));
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char(' '))),
+            Some(Command::TogglePause)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('p'))),
+            Some(Command::TogglePause)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Left)),
+            Some(Command::Seek(-5.0))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Right)),
+            Some(Command::Seek(5.0))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Down)),
+            Some(Command::Seek(-60.0))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Up)),
+            Some(Command::Seek(60.0))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('9'))),
+            Some(Command::VolumeDelta(-5))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('0'))),
+            Some(Command::VolumeDelta(5))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('-'))),
+            Some(Command::VolumeDelta(-5))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('+'))),
+            Some(Command::VolumeDelta(5))
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('m'))),
+            Some(Command::ToggleMute)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('<'))),
+            Some(Command::PrevTrack)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char(','))),
+            Some(Command::PrevTrack)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('>'))),
+            Some(Command::NextTrack)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('.'))),
+            Some(Command::NextTrack)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Enter)),
+            Some(Command::NextTrack)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('v'))),
+            Some(Command::CycleView)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('?'))),
+            Some(Command::ToggleHelp)
+        );
+        assert_eq!(
+            map_crossterm_key(key(KeyCode::Char('q'))),
+            Some(Command::Quit)
+        );
         assert_eq!(map_crossterm_key(key(KeyCode::Esc)), Some(Command::Escape));
         assert_eq!(
             map_crossterm_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),

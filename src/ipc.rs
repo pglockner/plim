@@ -257,9 +257,10 @@ impl SharedPlayerState {
             None => pos.max(0.0),
         };
 
-        let percent = self.duration_secs.filter(|&d| d > 0.0).map(|dur| {
-            ((clamped_pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32
-        });
+        let percent = self
+            .duration_secs
+            .filter(|&d| d > 0.0)
+            .map(|dur| ((clamped_pos / dur) * 100.0).round().clamp(0.0, 100.0) as u32);
 
         StatusSnapshot {
             pid: self.pid,
@@ -370,11 +371,9 @@ fn dispatch_request(
             Err(_) => IpcResponse::err("player state unavailable"),
         },
         IpcRequest::Queue => match shared.read() {
-            Ok(guard) => IpcResponse::ok_queue(
-                guard.queue_entries(),
-                guard.track_index,
-                guard.track_count,
-            ),
+            Ok(guard) => {
+                IpcResponse::ok_queue(guard.queue_entries(), guard.track_index, guard.track_count)
+            }
             Err(_) => IpcResponse::err("player state unavailable"),
         },
         IpcRequest::Pause => send_action(action_tx, IpcAction::Pause),
@@ -386,7 +385,9 @@ fn dispatch_request(
             (None, Some(p)) if p.is_finite() && p >= 0.0 => {
                 send_action(action_tx, IpcAction::SeekAbsolute(p))
             }
-            _ => IpcResponse::err("seek requires exactly one finite 'delta' or non-negative 'position'"),
+            _ => IpcResponse::err(
+                "seek requires exactly one finite 'delta' or non-negative 'position'",
+            ),
         },
         IpcRequest::Volume { set, delta } => match (set, delta) {
             (Some(v), None) if v <= 150 => send_action(action_tx, IpcAction::SetVolume(v)),
@@ -561,10 +562,7 @@ mod unix_ipc {
             }
 
             let listener = UnixListener::bind(&socket_path).map_err(|e| {
-                format!(
-                    "failed to bind IPC socket '{}': {e}",
-                    socket_path.display()
-                )
+                format!("failed to bind IPC socket '{}': {e}", socket_path.display())
             })?;
 
             // Restrict socket permissions strictly to the owning user (0600).
@@ -734,10 +732,9 @@ mod unix_ipc {
                     ));
                 }
                 if (meta.mode() & 0o077) != 0 {
-                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|e| {
-                            format!("failed to secure IPC dir '{}': {e}", dir.display())
-                        })?;
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                        |e| format!("failed to secure IPC dir '{}': {e}", dir.display()),
+                    )?;
                 }
                 Ok(())
             }
@@ -748,7 +745,10 @@ mod unix_ipc {
                     .map_err(|e| format!("failed to chmod IPC dir '{}': {e}", dir.display()))?;
                 Ok(())
             }
-            Err(e) => Err(format!("failed to inspect IPC dir '{}': {e}", dir.display())),
+            Err(e) => Err(format!(
+                "failed to inspect IPC dir '{}': {e}",
+                dir.display()
+            )),
         }
     }
 
@@ -793,8 +793,8 @@ mod unix_ipc {
         let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
 
-        let payload = serde_json::to_string(req)
-            .map_err(|e| format!("failed to encode IPC request: {e}"))?;
+        let payload =
+            serde_json::to_string(req).map_err(|e| format!("failed to encode IPC request: {e}"))?;
         writeln!(stream, "{payload}")
             .and_then(|_| stream.flush())
             .map_err(|e| format!("failed to send IPC request: {e}"))?;
@@ -1062,7 +1062,10 @@ mod tests {
         let shared = Arc::new(RwLock::new(SharedPlayerState::new(
             85,
             true,
-            vec![PathBuf::from("/music/a.flac"), PathBuf::from("/music/b.flac")],
+            vec![
+                PathBuf::from("/music/a.flac"),
+                PathBuf::from("/music/b.flac"),
+            ],
         )));
         {
             let mut g = shared.write().unwrap();

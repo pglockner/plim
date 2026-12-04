@@ -122,7 +122,10 @@ impl TrackDecoder {
         let mut format = symphonia::default::get_probe()
             .probe(&hint, mss, fmt_opts, meta_opts)
             .map_err(|e| {
-                format!("unsupported or unreadable audio file '{}': {e}", path.display())
+                format!(
+                    "unsupported or unreadable audio file '{}': {e}",
+                    path.display()
+                )
             })?;
 
         let track = format
@@ -186,19 +189,17 @@ impl TrackDecoder {
         let codec_name = codec_display_name(codec_params.codec);
 
         let duration_secs = match (num_frames, time_base) {
-            (Some(frames), Some(tb)) => {
-                Timestamp::try_from(frames)
-                    .ok()
-                    .and_then(|ts| tb.calc_time(ts))
-                    .map(|t| t.as_secs_f64())
-                    .or_else(|| {
-                        if sample_rate > 0 {
-                            Some(frames as f64 / sample_rate as f64)
-                        } else {
-                            None
-                        }
-                    })
-            }
+            (Some(frames), Some(tb)) => Timestamp::try_from(frames)
+                .ok()
+                .and_then(|ts| tb.calc_time(ts))
+                .map(|t| t.as_secs_f64())
+                .or_else(|| {
+                    if sample_rate > 0 {
+                        Some(frames as f64 / sample_rate as f64)
+                    } else {
+                        None
+                    }
+                }),
             (Some(frames), None) if sample_rate > 0 => Some(frames as f64 / sample_rate as f64),
             _ => None,
         };

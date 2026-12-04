@@ -410,10 +410,12 @@ fn play_track(
     );
 
     let mut cover_displayed = match opts.cover_mode {
-        CoverMode::Terminal if !opts.stdio_ipc && *verbosity == OutputVerbosity::Normal => cover_art
-            .as_ref()
-            .map(cover::terminal::render_inline)
-            .unwrap_or(false),
+        CoverMode::Terminal if !opts.stdio_ipc && *verbosity == OutputVerbosity::Normal => {
+            cover_art
+                .as_ref()
+                .map(cover::terminal::render_inline)
+                .unwrap_or(false)
+        }
         CoverMode::Window => {
             if let Some(handle) = window_handle {
                 handle.set_cover(initial_title.clone(), cover_art.clone());
@@ -602,10 +604,8 @@ fn play_track(
                             && opts.cover_mode == CoverMode::Terminal
                         {
                             if !cover_loaded {
-                                cover_art = cover::load_cover_art(
-                                    path,
-                                    track_info.embedded_cover.as_ref(),
-                                );
+                                cover_art =
+                                    cover::load_cover_art(path, track_info.embedded_cover.as_ref());
                                 cover_loaded = true;
                             }
                             cover_displayed = cover_art
@@ -630,10 +630,7 @@ fn play_track(
                         }
 
                         status.set_verbosity(next_mode);
-                        status.show_transient(
-                            format!("View: {}", next_mode.label()),
-                            osd_duration,
-                        );
+                        status.show_transient(format!("View: {}", next_mode.label()), osd_duration);
                     }
                 }
                 Ok(Command::ToggleHelp) => {
@@ -820,9 +817,9 @@ fn handle_ipc_action(
         }
         IpcAction::Load(new_tracks) => {
             let count = new_tracks.len();
-            let _ = env.reply.send(IpcResponse::ok_message(format!(
-                "loaded {count} track(s)"
-            )));
+            let _ = env
+                .reply
+                .send(IpcResponse::ok_message(format!("loaded {count} track(s)")));
             Some(TrackOutcome::Load(new_tracks))
         }
         IpcAction::Stop => {

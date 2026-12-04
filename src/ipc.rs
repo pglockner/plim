@@ -431,23 +431,73 @@ fn send_action(action_tx: &Sender<IpcEnvelope>, action: IpcAction) -> IpcRespons
 }
 
 /// Read a single bounded newline-delimited line (`<= MAX_JSON_LINE_BYTES`).
-fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+/// One result of `read_bounded_line`.
+#[derive(Debug, PartialEq)]
+enum JsonLine {
+    Line(String),
+    /// The line was too long or not UTF-8; it has been consumed, so the next read is the next line.
+    Invalid(String),
+    Eof,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<JsonLine> {
     let mut buf = Vec::new();
     let n = reader
+        .by_ref()
         .take((MAX_JSON_LINE_BYTES + 1) as u64)
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| format!("read error: {e}"))?;
+        .read_until(b'\n', &mut buf)?;
     if n == 0 {
-        return Ok(None);
+        return Ok(JsonLine::Eof);
     }
     if buf.len() > MAX_JSON_LINE_BYTES {
-        return Err(format!(
+        // Discard the rest of the oversized line so it is not read as new requests.
+        if buf.last() != Some(&b'\n') {
+            reader.skip_until(b'\n')?;
+        }
+        return Ok(JsonLine::Invalid(format!(
             "request exceeds maximum size of {MAX_JSON_LINE_BYTES} bytes"
-        ));
+        )));
     }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|_| "request is not valid UTF-8".to_string())
+    Ok(match String::from_utf8(buf) {
+        Ok(line) => JsonLine::Line(line),
+        Err(_) => JsonLine::Invalid("request is not valid UTF-8".to_string()),
+    })
+}
+
+/// Write one response as a single JSON line.
+fn write_json_line<W: Write>(out: &mut W, resp: &impl Serialize) -> io::Result<()> {
+    let mut json = serde_json::to_string(resp).map_err(io::Error::other)?;
+    json.push('\n');
+    out.write_all(json.as_bytes())?;
+    out.flush()
+}
+
+/// Answer JSON-line requests from `input` on `output` until `input` ends (or fails, or
+/// `stop_flag` is set), then ask the player to stop: the parent owns plim's lifetime.
+/// A malformed line gets an error reply and the loop carries on.
+fn serve_json_lines<R: BufRead, W: Write>(
+    mut input: R,
+    mut output: W,
+    shared: &Arc<RwLock<SharedPlayerState>>,
+    action_tx: &Sender<IpcEnvelope>,
+    stop_flag: &AtomicBool,
+) {
+    while !stop_flag.load(Ordering::Relaxed) {
+        let resp = match read_bounded_line(&mut input) {
+            Ok(JsonLine::Line(line)) if line.trim().is_empty() => continue,
+            Ok(JsonLine::Line(line)) => handle_json_line(&line, shared, action_tx),
+            Ok(JsonLine::Invalid(err)) => IpcResponse::err(err),
+            Ok(JsonLine::Eof) | Err(_) => break,
+        };
+        if write_json_line(&mut output, &resp).is_err() {
+            break;
+        }
+    }
+    let (reply_tx, _) = mpsc::sync_channel(1);
+    let _ = action_tx.send(IpcEnvelope {
+        action: IpcAction::Stop,
+        reply: reply_tx,
+    });
 }
 
 /// Start cross-platform `--stdio-ipc` loop reading JSON lines on stdin and writing responses on stdout.
@@ -457,41 +507,13 @@ pub fn spawn_stdio_ipc(
     stop_flag: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        let stdin = io::stdin();
-        let mut reader = BufReader::new(stdin.lock());
-        while !stop_flag.load(Ordering::Relaxed) {
-            match read_bounded_line(&mut reader) {
-                Ok(Some(line)) => {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let resp = handle_json_line(&line, &shared, &action_tx);
-                    if let Ok(json) = serde_json::to_string(&resp) {
-                        let mut out = io::stdout().lock();
-                        let _ = writeln!(out, "{json}");
-                        let _ = out.flush();
-                    }
-                }
-                Ok(None) => {
-                    // Parent closed stdin — exit cleanly.
-                    let (reply_tx, _) = mpsc::sync_channel(1);
-                    let _ = action_tx.send(IpcEnvelope {
-                        action: IpcAction::Stop,
-                        reply: reply_tx,
-                    });
-                    break;
-                }
-                Err(err) => {
-                    let resp = IpcResponse::err(err);
-                    if let Ok(json) = serde_json::to_string(&resp) {
-                        let mut out = io::stdout().lock();
-                        let _ = writeln!(out, "{json}");
-                        let _ = out.flush();
-                    }
-                    break;
-                }
-            }
-        }
+        serve_json_lines(
+            io::stdin().lock(),
+            io::stdout(),
+            &shared,
+            &action_tx,
+            &stop_flag,
+        );
     })
 }
 
@@ -638,10 +660,7 @@ mod unix_ipc {
 
     fn write_single_response(mut stream: UnixStream, resp: &IpcResponse) {
         let _ = stream.set_write_timeout(Some(SERVER_CLIENT_TIMEOUT));
-        if let Ok(json) = serde_json::to_string(resp) {
-            let _ = writeln!(stream, "{json}");
-            let _ = stream.flush();
-        }
+        let _ = write_json_line(&mut stream, resp);
     }
 
     fn handle_unix_client(
@@ -659,27 +678,14 @@ mod unix_ipc {
         let mut reader = BufReader::new(read_stream);
 
         loop {
-            match read_bounded_line(&mut reader) {
-                Ok(Some(line)) => {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let resp = handle_json_line(&line, &shared, &action_tx);
-                    if let Ok(json) = serde_json::to_string(&resp)
-                        && (writeln!(stream, "{json}").is_err() || stream.flush().is_err())
-                    {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    let resp = IpcResponse::err(err);
-                    if let Ok(json) = serde_json::to_string(&resp) {
-                        let _ = writeln!(stream, "{json}");
-                        let _ = stream.flush();
-                    }
-                    break;
-                }
+            let resp = match read_bounded_line(&mut reader) {
+                Ok(JsonLine::Line(line)) if line.trim().is_empty() => continue,
+                Ok(JsonLine::Line(line)) => handle_json_line(&line, &shared, &action_tx),
+                Ok(JsonLine::Invalid(err)) => IpcResponse::err(err),
+                Ok(JsonLine::Eof) | Err(_) => break,
+            };
+            if write_json_line(&mut stream, &resp).is_err() {
+                break;
             }
         }
     }
@@ -791,17 +797,15 @@ mod unix_ipc {
         let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
 
-        let payload =
-            serde_json::to_string(req).map_err(|e| format!("failed to encode IPC request: {e}"))?;
-        writeln!(stream, "{payload}")
-            .and_then(|_| stream.flush())
+        write_json_line(&mut stream, req)
             .map_err(|e| format!("failed to send IPC request: {e}"))?;
 
         let mut reader = BufReader::new(stream);
         match read_bounded_line(&mut reader) {
-            Ok(Some(line)) => serde_json::from_str::<IpcResponse>(&line)
+            Ok(JsonLine::Line(line)) => serde_json::from_str::<IpcResponse>(&line)
                 .map_err(|e| format!("invalid JSON response from plim: {e}")),
-            Ok(None) => Err("plim closed IPC connection without responding".to_string()),
+            Ok(JsonLine::Invalid(e)) => Err(format!("invalid response from plim: {e}")),
+            Ok(JsonLine::Eof) => Err("plim closed IPC connection without responding".to_string()),
             Err(_) => {
                 let pid_hint = parse_pid_from_socket_name(socket_path)
                     .map(|p| format!(" (pid {p})"))
@@ -846,16 +850,12 @@ mod unix_ipc {
                 Ok(mut stream) => {
                     let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
-                    let req = serde_json::to_string(&IpcRequest::Status).unwrap_or_default();
-                    let ok_write = writeln!(stream, "{req}")
-                        .and_then(|_| stream.flush())
-                        .is_ok();
-                    if !ok_write {
+                    if write_json_line(&mut stream, &IpcRequest::Status).is_err() {
                         continue;
                     }
                     let mut reader = BufReader::new(stream);
                     match read_bounded_line(&mut reader) {
-                        Ok(Some(line)) => {
+                        Ok(JsonLine::Line(line)) => {
                             if let Ok(resp) = serde_json::from_str::<IpcResponse>(&line)
                                 && resp.ok
                             {
@@ -1097,17 +1097,37 @@ mod tests {
     }
 
     #[test]
-    fn bounded_line_rejects_oversized_requests() {
-        let huge = format!("{}\n", "a".repeat(MAX_JSON_LINE_BYTES + 16));
-        let mut cursor = io::Cursor::new(huge.into_bytes());
-        assert!(read_bounded_line(&mut cursor).is_err());
+    fn stdio_loop_survives_bad_lines_and_stops_player_at_eof() {
+        // An exactly-at-limit line, an oversized one, a non-UTF-8 one, then a valid request.
+        let at_limit = format!("{}\n", " ".repeat(MAX_JSON_LINE_BYTES - 1));
+        let mut input = at_limit.into_bytes();
+        input.extend(format!("{{\"cmd\":\"{}\"}}\n", "x".repeat(MAX_JSON_LINE_BYTES)).bytes());
+        input.extend(b"\xff\xfe\n");
+        input.extend(b"{\"cmd\":\"status\"}\n");
 
-        let small = "{\"cmd\":\"status\"}\n".to_string();
-        let mut cursor_ok = io::Cursor::new(small.into_bytes());
+        let shared = Arc::new(RwLock::new(SharedPlayerState::new(100, false, vec![])));
+        let (tx, rx) = mpsc::channel();
+        let mut output = Vec::new();
+        let stop = AtomicBool::new(false);
+        serve_json_lines(io::Cursor::new(input), &mut output, &shared, &tx, &stop);
+
+        let replies: Vec<IpcResponse> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let errors: Vec<_> = replies.iter().map(|r| r.error.as_deref()).collect();
         assert_eq!(
-            read_bounded_line(&mut cursor_ok).unwrap().as_deref(),
-            Some("{\"cmd\":\"status\"}\n")
+            errors,
+            vec![
+                Some("request exceeds maximum size of 65536 bytes"),
+                Some("request is not valid UTF-8"),
+                None,
+            ]
         );
+        assert!(replies[2].status.is_some());
+        // stdin closing asks the player to stop.
+        assert!(matches!(rx.try_recv().unwrap().action, IpcAction::Stop));
     }
 
     /// A fresh `0700` directory under the system temp dir, unique to this test process.

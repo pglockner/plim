@@ -71,7 +71,7 @@ fn main() -> ExitCode {
         return match ipc::run_ctl(ctl) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("plim ctl: {err}");
+                ui::write_warning(&format!("plim ctl: {err}"));
                 ExitCode::FAILURE
             }
         };
@@ -85,7 +85,7 @@ fn main() -> ExitCode {
     let tracks = match cli::resolve_inputs(&args.inputs) {
         Ok(t) => t,
         Err(err) => {
-            eprintln!("plim: {err}");
+            ui::write_warning(&format!("plim: {err}"));
             return ExitCode::FAILURE;
         }
     };
@@ -181,7 +181,7 @@ fn run_player(
         match IpcServer::start(Some(explicit), Arc::clone(&shared_state), ipc_tx.clone()) {
             Ok(srv) => Some(srv),
             Err(err) => {
-                eprintln!("plim: {err}");
+                ui::write_warning(&format!("plim: {err}"));
                 return ExitCode::FAILURE;
             }
         }

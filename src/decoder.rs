@@ -408,8 +408,10 @@ fn extract_tags_from_container(container: &MetadataContainer, tags: &mut TrackTa
     }
 }
 
+/// Store a tag value, sanitized for the terminal (tags are untrusted file content).
 fn set_non_empty(slot: &mut Option<String>, val: String) {
-    let trimmed = val.trim();
+    let clean = crate::ui::sanitize(&val);
+    let trimmed = clean.trim();
     if !trimmed.is_empty() {
         *slot = Some(trimmed.to_string());
     }
@@ -463,7 +465,7 @@ fn short_media_type(mime: &str) -> String {
     } else if lower.contains("bmp") {
         "bmp".to_string()
     } else {
-        lower.trim_start_matches("image/").to_string()
+        crate::ui::sanitize(lower.trim_start_matches("image/"))
     }
 }
 
@@ -472,16 +474,17 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// Generate a minimal valid stereo 16-bit PCM WAV file containing a 440 Hz sine wave.
-    fn write_test_wav(path: &Path, sample_rate: u32, duration_secs: f32) {
+    /// Generate a minimal stereo 16-bit PCM WAV file containing a 440 Hz sine wave, preceded by
+    /// `prefix` (such as an ID3v2 tag).
+    fn write_test_wav(path: &Path, sample_rate: u32, num_frames: u32, prefix: &[u8]) {
         let channels: u16 = 2;
         let bits_per_sample: u16 = 16;
-        let num_frames = (sample_rate as f32 * duration_secs) as u32;
         let data_bytes = num_frames * u32::from(channels) * u32::from(bits_per_sample / 8);
-        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let byte_rate = sample_rate.wrapping_mul(u32::from(channels * (bits_per_sample / 8)));
         let block_align = channels * (bits_per_sample / 8);
 
         let mut f = File::create(path).unwrap();
+        f.write_all(prefix).unwrap();
         f.write_all(b"RIFF").unwrap();
         f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
         f.write_all(b"WAVE").unwrap();
@@ -507,6 +510,42 @@ mod tests {
         }
     }
 
+    /// An ID3v2.4 tag with UTF-8 text frames.
+    fn id3_tag(frames: &[(&[u8; 4], &str)]) -> Vec<u8> {
+        let syncsafe = |n: usize| (0..4).rev().map(move |i| ((n >> (7 * i)) & 0x7f) as u8);
+        let mut body = Vec::new();
+        for (id, text) in frames {
+            body.extend_from_slice(*id);
+            body.extend(syncsafe(text.len() + 1));
+            body.extend_from_slice(&[0, 0, 3]); // flags, then encoding 3 (UTF-8)
+            body.extend_from_slice(text.as_bytes());
+        }
+        let mut tag = b"ID3\x04\x00\x00".to_vec();
+        tag.extend(syncsafe(body.len()));
+        tag.extend_from_slice(&body);
+        tag
+    }
+
+    #[test]
+    fn crafted_tags_cannot_reach_the_terminal() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("plim_test_{}_esc.wav", std::process::id()));
+        let id3 = id3_tag(&[
+            (b"TIT2", "\x1b]0;pwned\x07Song\x1b[2J"),
+            (b"TPE1", "\x1b[31mBand\x1b[0m\u{9b}2J\n"),
+        ]);
+        write_test_wav(&tmp_path, 44_100, 100, &id3);
+
+        let decoder = TrackDecoder::open(&tmp_path).expect("open tagged wav");
+        let _ = std::fs::remove_file(&tmp_path);
+        let tags = &decoder.info.tags;
+        assert_eq!(tags.title.as_deref(), Some("Song"));
+        assert_eq!(tags.artist.as_deref(), Some("Band"));
+
+        let line = crate::ui::format_track_title_line(&tmp_path, &decoder.info, 0, 1, false);
+        assert_eq!(line, "♪  Band - Song");
+    }
+
     #[test]
     fn decode_and_seek_generated_wav() {
         let tmp_path = std::env::temp_dir().join(format!(
@@ -514,7 +553,7 @@ mod tests {
             std::process::id(),
             "decode_seek"
         ));
-        write_test_wav(&tmp_path, 44_100, 0.5);
+        write_test_wav(&tmp_path, 44_100, 22_050, &[]);
 
         let mut decoder = TrackDecoder::open(&tmp_path).expect("open wav");
         assert_eq!(decoder.info.codec_name, "pcm");

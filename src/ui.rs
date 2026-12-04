@@ -212,24 +212,74 @@ pub fn print_divider() {
 }
 
 /// Write a clean warning line to stderr without breaking raw-mode alignment.
+/// The text is sanitized, since warnings often quote file names.
 pub fn write_warning(text: &str) {
     let mut err = io::stderr().lock();
-    let _ = write!(err, "{text}\r\n");
+    let _ = write!(err, "{}\r\n", sanitize(text));
     let _ = err.flush();
+}
+
+/// Make untrusted text (tags, file names) safe to print: drop terminal escape sequences and
+/// every other control character, and turn tabs and line breaks into spaces.
+pub fn sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => skip_csi(&mut chars),
+                Some(']' | 'P' | 'X' | '^' | '_') => skip_control_string(&mut chars),
+                _ => {} // two-character sequence such as `ESC c`
+            },
+            '\u{9b}' => skip_csi(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_control_string(&mut chars),
+            '\t' | '\n' | '\r' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Skip CSI parameter and intermediate bytes up to and including the final byte.
+fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for c in chars.by_ref() {
+        if !('\x20'..='\x3f').contains(&c) {
+            break;
+        }
+    }
+}
+
+/// Skip an OSC/DCS-style string up to its terminator (BEL, `ESC \`, or C1 ST).
+fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        match c {
+            '\x07' | '\u{9c}' => break,
+            '\x1b' => {
+                chars.next_if_eq(&'\\');
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The file stem (or name) shown when a track has no title tag, sanitized for the terminal.
+fn file_label(path: &Path) -> String {
+    let name = path
+        .file_stem()
+        .or_else(|| path.file_name())
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "track".into());
+    sanitize(&name)
 }
 
 /// Compute a short human-readable track label (used in minimal/super-minimal output).
 pub fn track_short_label(path: &Path, track: &TrackInfo) -> String {
-    let fallback = path
-        .file_stem()
-        .or_else(|| path.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("track");
-
     match (&track.tags.artist, &track.tags.title) {
         (Some(artist), Some(title)) => format!("{artist} - {title}"),
         (None, Some(title)) => title.clone(),
-        _ => fallback.to_string(),
+        _ => file_label(path),
     }
 }
 
@@ -268,7 +318,7 @@ pub fn set_terminal_title(title: &str) {
     if !stdout_supports_ansi() || !is_foreground_tty() {
         return;
     }
-    let clean: String = title.chars().filter(|c| !c.is_control()).collect();
+    let clean = sanitize(title);
     let mut out = io::stdout().lock();
     let _ = write!(out, "\x1b]0;{clean}\x07");
     let _ = out.flush();
@@ -305,17 +355,10 @@ pub fn format_track_title_line(
     total_tracks: usize,
     styled: bool,
 ) -> String {
-    let title = track
-        .tags
-        .title
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .or_else(|| path.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("track")
-        });
+    let title = match track.tags.title.as_deref() {
+        Some(t) if !t.trim().is_empty() => t.to_string(),
+        _ => file_label(path),
+    };
 
     let artist = track
         .tags

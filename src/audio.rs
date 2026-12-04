@@ -7,6 +7,9 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 
+/// Cap on distinct stream error messages printed per output stream.
+const MAX_REPORTED_STREAM_ERRORS: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct OutputInfo {
     pub host_name: String,
@@ -190,7 +193,9 @@ impl AudioOutput {
         let state = Arc::new(PlaybackState::new(initial_volume, out_rate));
         let cb_state = Arc::clone(&state);
 
-        let err_fn = |err: cpal::Error| {
+        // Distinct error messages already shown for this stream.
+        let mut reported: Vec<String> = Vec::new();
+        let err_fn = move |err: cpal::Error| {
             // Transient xruns, automatic output reroutes (e.g. AirPods connect), and realtime
             // priority refusals are non-fatal — don't spam the terminal or background shell.
             if matches!(
@@ -201,9 +206,18 @@ impl AudioOutput {
             ) {
                 return;
             }
-            if crate::ui::is_foreground_tty() {
-                eprintln!("\r\nAudio stream error: {err}");
+            if !crate::ui::is_foreground_tty() {
+                return;
             }
+            // Backends may retry a failing call in a tight loop (e.g. older ALSA pulse plugins
+            // return EIO from snd_pcm_avail_delay until PulseAudio has timing data, fixed upstream
+            // in alsa-plugins#67), so report each distinct error once per stream, not per retry.
+            let msg = err.to_string();
+            if reported.len() >= MAX_REPORTED_STREAM_ERRORS || reported.contains(&msg) {
+                return;
+            }
+            eprintln!("\r\nAudio stream error: {msg}");
+            reported.push(msg);
         };
 
         let stream = match sample_format {

@@ -132,7 +132,7 @@ Decoded in 100% pure Rust (with automatic FFT resampling when the track sample r
 
 ### CLI Control (`plim ctl`)
 
-On macOS and Linux, every `plim` instance listens on a user-private per-PID Unix socket (`0600` socket in a `0700` dir: the first usable of `$XDG_RUNTIME_DIR/plim/`, `$TMPDIR/plim/`, `/tmp/plim-<uid>/`). Multiple concurrent instances never collide, stale sockets are pruned automatically, and `--no-ipc` disables IPC completely. If that dir is not private, `plim` says so in one line and plays without a socket.
+On macOS and Linux, every `plim` instance listens on a user-private per-PID Unix socket (`0600` socket in a `0700` dir: `$XDG_RUNTIME_DIR/plim/` if that variable is set, else `$TMPDIR/plim/`, else `/tmp/plim-<uid>/`). Multiple concurrent instances never collide, stale sockets are pruned automatically, and `--no-ipc` disables IPC completely. If that dir is not private, `plim` says so in one line and plays without a socket.
 
 ```bash
 plim album/ &                 # start playing in the background

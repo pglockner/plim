@@ -7,6 +7,7 @@
 - Added `,` and `.` track navigation mirroring `<` and `>`, plus synchronized `▶`/`⏸ Artist - Title [idx/total] (XX%)` titlebar updates.
 - Paused the underlying OS audio stream across `Ctrl+Z` suspend/resume and suppressed benign xrun/device-reroute warnings so backgrounding (`bg`) is silent.
 - Added zero-escape `TERM=dumb` support using `\r` + space padding, inline plain-text `?` help, and `(not displayed)` cover-art indicators on non-graphics terminals.
+- Fixed `Audio stream error` spam under WSL2, where older ALSA PulseAudio plugins return EIO in a tight retry loop: each distinct stream error is now printed once per stream, up to 8 messages.
 
 ## 0.1 (2026-12-03)
 

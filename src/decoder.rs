@@ -16,6 +16,9 @@ use symphonia::core::meta::{
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 use symphonia_opus::OpusDecoder;
 
+/// Highest sample rate accepted from a file header (768 kHz covers every real format).
+const MAX_SAMPLE_RATE: u32 = 768_000;
+
 /// Build a shared codec registry containing all enabled Symphonia codecs plus pure-Rust Opus.
 fn codec_registry() -> &'static CodecRegistry {
     static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
@@ -179,6 +182,13 @@ impl TrackDecoder {
         let sample_rate = codec_params
             .sample_rate
             .ok_or_else(|| format!("unknown sample rate in '{}'", path.display()))?;
+        // A crafted header can claim any rate; the resampler sizes its buffers from it.
+        if !(1..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+            return Err(format!(
+                "unsupported sample rate {sample_rate} Hz in '{}' (max {MAX_SAMPLE_RATE} Hz)",
+                path.display()
+            ));
+        }
 
         let channels = codec_params
             .channels
@@ -544,6 +554,17 @@ mod tests {
 
         let line = crate::ui::format_track_title_line(&tmp_path, &decoder.info, 0, 1, false);
         assert_eq!(line, "♪  Band - Song");
+    }
+
+    #[test]
+    fn absurd_sample_rate_is_rejected_before_allocating() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("plim_test_{}_rate.wav", std::process::id()));
+        write_test_wav(&tmp_path, 4_000_000_000, 10, &[]);
+        let result = TrackDecoder::open(&tmp_path);
+        let _ = std::fs::remove_file(&tmp_path);
+        let err = result.err().expect("a 4 GHz header must be refused");
+        assert!(err.contains("sample rate"), "unexpected error: {err}");
     }
 
     #[test]

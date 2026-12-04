@@ -299,15 +299,19 @@
       <tspan class="bold">A:</tspan><tspan class="text"> 00:00:34 </tspan><tspan class="dim">/</tspan><tspan class="text"> 00:04:32 </tspan><tspan class="dim">(12%)</tspan>
     </text>
 
-    <!-- Dismissable ? Inline Help Overlay -->
+    <!-- Dismissable ? Inline Help Overlay: mirrors HELP_ROWS and show_help() in src/ui.rs,
+         padded like "  {k1:<9}   {d1:<16}   {k2:<7}   {d2}". xml:space="preserve" on each
+         <text> keeps the column padding (SVG collapses runs of spaces by default; Chrome
+         ignores the attribute when it is only on the parent <g>). -->
     <g class="n-help">
-      <text x="24" y="462" class="mono dim">─────────────────────────────────────────────────────────</text>
-      <text x="24" y="480" class="mono"><tspan class="cyan">  Space / p</tspan><tspan class="text">   Pause / resume     </tspan><tspan class="cyan">← / →</tspan><tspan class="text">     Seek -5s/+5s</tspan></text>
-      <text x="24" y="498" class="mono"><tspan class="cyan">  ↓ / ↑</tspan><tspan class="text">       Seek -60s/+60s     </tspan><tspan class="cyan">9 / 0</tspan><tspan class="text">     Volume - / +</tspan></text>
-      <text x="24" y="516" class="mono"><tspan class="cyan">  - / +</tspan><tspan class="text">       Volume - / +       </tspan><tspan class="cyan">m</tspan><tspan class="text">         Toggle mute</tspan></text>
-      <text x="24" y="534" class="mono"><tspan class="cyan">  &lt; / &gt; , .</tspan><tspan class="text">   Prev / Next        </tspan><tspan class="cyan">Enter</tspan><tspan class="text">     Next track</tspan></text>
-      <text x="24" y="552" class="mono"><tspan class="cyan">  v</tspan><tspan class="text">           Cycle view mode    </tspan><tspan class="cyan">Ctrl+Z</tspan><tspan class="text">    Suspend (bg)</tspan></text>
-      <text x="24" y="570" class="mono dim">──────────────── Press ? or Esc to dismiss ──────────────</text>
+      <text xml:space="preserve" x="24" y="458" class="mono dim">─────────────────────────────────────────────────────────</text>
+      <text xml:space="preserve" x="24" y="475" class="mono"><tspan class="cyan">  Space / p</tspan><tspan class="text">   Pause / resume     </tspan><tspan class="cyan">← / →</tspan><tspan class="text">     Seek -5s/+5s</tspan></text>
+      <text xml:space="preserve" x="24" y="492" class="mono"><tspan class="cyan">  ↓ / ↑</tspan><tspan class="text">       Seek -60s/+60s     </tspan><tspan class="cyan">9 / 0</tspan><tspan class="text">     Volume - / +</tspan></text>
+      <text xml:space="preserve" x="24" y="509" class="mono"><tspan class="cyan">  - / +</tspan><tspan class="text">       Volume - / +       </tspan><tspan class="cyan">m</tspan><tspan class="text">         Toggle mute</tspan></text>
+      <text xml:space="preserve" x="24" y="526" class="mono"><tspan class="cyan">  &lt; / &gt; , .</tspan><tspan class="text">   Prev / Next        </tspan><tspan class="cyan">Enter</tspan><tspan class="text">     Next track</tspan></text>
+      <text xml:space="preserve" x="24" y="543" class="mono"><tspan class="cyan">  v</tspan><tspan class="text">           Cycle view mode    </tspan><tspan class="cyan">Ctrl+Z</tspan><tspan class="text">    Suspend (bg)</tspan></text>
+      <text xml:space="preserve" x="24" y="560" class="mono"><tspan class="cyan">  ?</tspan><tspan class="text">           Toggle help        </tspan><tspan class="cyan">q / Esc</tspan><tspan class="text">   Quit</tspan></text>
+      <text xml:space="preserve" x="24" y="577" class="mono dim">──────────────── Press ? or Esc to dismiss ──────────────</text>
     </g>
   </g>
 

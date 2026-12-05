@@ -670,6 +670,11 @@ pub fn poll_terminal_command(timeout: Duration) -> Option<Command> {
 }
 
 pub fn map_crossterm_key(key: KeyEvent) -> Option<Command> {
+    // No binding uses Alt. Ignoring it also keeps stray ESC-prefixed input from acting as keys:
+    // crossterm reads `ESC _` (the start of a late Kitty graphics reply) as Alt+`_`.
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        return None;
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
             KeyCode::Char('c') | KeyCode::Char('C') => Some(Command::Quit),
@@ -1022,5 +1027,13 @@ mod tests {
             map_crossterm_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
             Some(Command::Suspend)
         );
+    }
+
+    #[test]
+    fn alt_modified_keys_are_ignored() {
+        // A Kitty graphics reply arriving after the probe gave up starts with `ESC _`, which
+        // crossterm reads as Alt+`_`; unmodified `_` is Volume−.
+        let alt_underscore = KeyEvent::new(KeyCode::Char('_'), KeyModifiers::ALT);
+        assert_eq!(map_crossterm_key(alt_underscore), None);
     }
 }

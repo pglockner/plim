@@ -23,6 +23,7 @@ use crate::audio::{AudioOutput, AudioResampler, PlaybackState, remap_channels};
 use crate::cli::{Args, CoverMode, OutputVerbosity, Playlist, TopCommand};
 #[cfg(not(feature = "cover-window"))]
 use crate::cover::CoverArt;
+use crate::cover::terminal::TerminalGraphics;
 use crate::decoder::{DecodeEvent, TrackDecoder, clamp_seek_target};
 use crate::ipc::{IpcAction, IpcEnvelope, IpcResponse, IpcServer, SharedPlayerState};
 use crate::ui::{Command, Screen, TerminalGuard};
@@ -68,6 +69,7 @@ struct PlayerOptions {
 /// What lasts from one track to the next while the queue plays.
 struct Player {
     cover_mode: CoverMode,
+    terminal_graphics: TerminalGraphics,
     screen: Screen,
     volume: u16,
     muted: bool,
@@ -244,6 +246,18 @@ fn run_player(
         .unwrap_or(false);
     let fg_input_enabled = Arc::new(AtomicBool::new(initial_fg));
 
+    // Detect terminal graphics once before the input thread starts reading stdin, so any active
+    // capability probe (Kitty graphics query + DA1) cannot race keyboard input.
+    let terminal_graphics = if opts.cover_mode == CoverMode::Terminal {
+        if initial_fg {
+            cover::terminal::detect_protocol()
+        } else {
+            cover::terminal::detect_protocol_from_env()
+        }
+    } else {
+        TerminalGraphics::None
+    };
+
     let input_thread = if !opts.stdio_ipc && io::stdin().is_terminal() {
         let stop_flag = Arc::clone(&stop_input);
         let fg_flag = Arc::clone(&fg_input_enabled);
@@ -270,6 +284,7 @@ fn run_player(
 
     let mut player = Player {
         cover_mode: opts.cover_mode,
+        terminal_graphics,
         screen: Screen::new(opts.verbosity, opts.stdio_ipc),
         volume: opts.initial_volume,
         muted: false,
@@ -425,7 +440,7 @@ impl Player {
         let mut cover_displayed = match self.cover_mode {
             CoverMode::Terminal if need_cover_now => cover_art
                 .as_ref()
-                .map(cover::terminal::render_inline)
+                .map(|art| cover::terminal::render_inline(art, self.terminal_graphics))
                 .unwrap_or(false),
             CoverMode::Window => {
                 if let Some(handle) = &self.window {
@@ -629,7 +644,9 @@ impl Player {
                                 }
                                 cover_displayed = cover_art
                                     .as_ref()
-                                    .map(cover::terminal::render_inline)
+                                    .map(|art| {
+                                        cover::terminal::render_inline(art, self.terminal_graphics)
+                                    })
                                     .unwrap_or(false);
                             }
                             self.screen.header(&TrackHeader {

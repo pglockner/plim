@@ -162,7 +162,7 @@ fn probe_terminal() -> TerminalGraphics {
     // `is_foreground_tty` also requires stdin to be a terminal.
     if !crate::ui::is_foreground_tty()
         || !crossterm::terminal::is_raw_mode_enabled().unwrap_or(false)
-        || !crossterm::terminal::size().is_ok_and(|(cols, _)| cols >= PROBE_MIN_COLUMNS)
+        || !stdout_columns().is_some_and(|cols| cols >= PROBE_MIN_COLUMNS)
     {
         return TerminalGraphics::None;
     }
@@ -180,6 +180,21 @@ fn probe_terminal() -> TerminalGraphics {
         let _ = out.flush();
     }
     parse_probe_response(&reply)
+}
+
+/// Width of the terminal on stdout. Asks stdout directly: `crossterm::terminal::size` opens
+/// `/dev/tty`, which makes an exiting session leader wait for its terminal's output to drain.
+#[cfg(unix)]
+fn stdout_columns() -> Option<u16> {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ writes one `winsize` into `size`, which outlives the call.
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    (rc == 0).then_some(size.ws_col)
 }
 
 /// Read the terminal's reply until the DA1 answer, `PROBE_MAX_BYTES`, or `PROBE_TIMEOUT`.

@@ -747,9 +747,17 @@ mod tests {
         (path.into(), info, cover)
     }
 
-    /// Everything a foreground session writes in one view: banner, header, status redraws with
-    /// short messages and a pause, help, title, a view change and the end of the track.
+    /// Everything a foreground session on a terminal writes in one view.
     fn session_bytes(term: Term, mode: OutputVerbosity, crafted: bool) -> String {
+        play_session(
+            Screen::with_output(Vec::new(), term, mode, false, true, || true),
+            crafted,
+        )
+    }
+
+    /// Drive a screen through banner, header, status redraws with short messages and a pause,
+    /// title, help on and off, a view change and the end of the track; return what it wrote.
+    fn play_session(mut screen: Screen<Vec<u8>>, crafted: bool) -> String {
         let (path, info, cover) = sample_track(crafted);
         let ao = crate::audio::OutputInfo {
             host_name: "coreaudio".into(),
@@ -766,7 +774,6 @@ mod tests {
             cover_displayed: false,
             ao: &ao,
         };
-        let mut screen = Screen::with_output(Vec::new(), term, mode, false, true, || true);
         screen.banner();
         screen.header(&header);
         screen.start_track(track_short_label(&path, &info), 0, 2);
@@ -803,6 +810,19 @@ mod tests {
                 // The help and the status line were really written.
                 assert!(out.contains("Toggle help") && out.contains("00:00:04"));
             }
+        }
+    }
+
+    #[test]
+    fn quiet_or_background_screen_writes_nothing() {
+        for mode in VIEWS {
+            // --stdio-ipc: stdout carries JSON replies only.
+            let quiet = Screen::with_output(Vec::new(), Term::Color, mode, true, true, || true);
+            assert_eq!(play_session(quiet, false), "", "{mode:?} quiet");
+            // A background job must not write to its terminal.
+            let background =
+                Screen::with_output(Vec::new(), Term::Color, mode, false, true, || false);
+            assert_eq!(play_session(background, false), "", "{mode:?} background");
         }
     }
 

@@ -7,34 +7,11 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 
-use crate::audio::OutputInfo;
 use crate::cli::OutputVerbosity;
-use crate::cover::CoverArt;
 use crate::decoder::TrackInfo;
+use crate::view::{self, Status, Term, TrackHeader};
 
 pub const VOLUME_STEP: i32 = 5;
-
-const HELP_ROWS: &[(&str, &str, &str, &str)] = &[
-    ("Space / p", "Pause / resume", "← / →", "Seek -5s/+5s"),
-    ("↓ / ↑", "Seek -60s/+60s", "9 / 0", "Volume - / +"),
-    ("- / +", "Volume - / +", "m", "Toggle mute"),
-    ("< / > , .", "Prev / Next", "Enter", "Next track"),
-    ("v", "Cycle view mode", "Ctrl+Z", "Suspend (bg)"),
-    ("?", "Toggle help", "q / Esc", "Quit"),
-];
-const HELP_LINE_COUNT: usize = 8;
-
-// Standard 16-color / SGR styling helpers (theme-native, graceful fallback when NO_COLOR or non-TTY).
-const RESET: &str = "\x1b[0m";
-const BOLD: &str = "\x1b[1m";
-const DIM: &str = "\x1b[2m";
-const ITALIC: &str = "\x1b[3m";
-const BOLD_ITALIC: &str = "\x1b[1;3m";
-const BOLD_ITALIC_CYAN: &str = "\x1b[1;3;36m";
-const CYAN: &str = "\x1b[36m";
-const MAGENTA: &str = "\x1b[35m";
-const BOLD_MAGENTA: &str = "\x1b[1;35m";
-const YELLOW: &str = "\x1b[33m";
 
 static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TITLE_PUSHED: AtomicBool = AtomicBool::new(false);
@@ -83,11 +60,6 @@ pub fn stdout_supports_ansi() -> bool {
     std::env::var("TERM")
         .map(|t| !t.eq_ignore_ascii_case("dumb"))
         .unwrap_or(true)
-}
-
-/// Returns `true` when ANSI color/style sequences should be emitted (respects `NO_COLOR`).
-pub fn use_ansi_style() -> bool {
-    stdout_supports_ansi() && std::env::var_os("NO_COLOR").is_none()
 }
 
 /// Suspend the current process via `SIGTSTP` on Unix (standard `Ctrl+Z` job control).
@@ -254,27 +226,6 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Write a complete line cleanly in both raw mode and normal mode (using `\r\n`).
-pub fn write_line(text: &str) {
-    let mut out = io::stdout().lock();
-    let _ = write!(out, "{text}\r\n");
-    let _ = out.flush();
-}
-
-/// Print a subtle horizontal divider between tracks or view transitions.
-pub fn print_divider() {
-    if io::stdout().is_terminal() && !is_foreground_tty() {
-        return;
-    }
-    if use_ansi_style() {
-        write_line(&format!(
-            "{DIM}────────────────────────────────────────{RESET}"
-        ));
-    } else {
-        write_line("----------------------------------------");
-    }
-}
-
 /// Write a clean warning line to stderr without breaking raw-mode alignment.
 /// The text is sanitized, since warnings often quote file names.
 pub fn write_warning(text: &str) {
@@ -328,14 +279,14 @@ fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-/// The file stem (or name) shown when a track has no title tag, sanitized for the terminal.
 /// The file name (with extension), safe to print.
 pub fn file_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     sanitize(&name.to_string_lossy())
 }
 
-fn file_label(path: &Path) -> String {
+/// The file stem (or name) shown when a track has no title tag, sanitized for the terminal.
+pub fn file_label(path: &Path) -> String {
     let name = path
         .file_stem()
         .or_else(|| path.file_name())
@@ -378,214 +329,6 @@ pub fn format_titlebar(
     }
 }
 
-/// Update the terminal window titlebar via OSC 0 (only emits when foreground ANSI TTY).
-pub fn set_terminal_title(title: &str) {
-    if !stdout_supports_ansi() || !is_foreground_tty() {
-        return;
-    }
-    let clean = sanitize(title);
-    let mut out = io::stdout().lock();
-    let _ = write!(out, "\x1b]0;{clean}\x07");
-    let _ = out.flush();
-}
-
-/// Format the one-line app header banner (`plim v0.1.0`), italicized when ANSI styling is active.
-pub fn format_app_banner(styled: bool) -> String {
-    let ver = env!("CARGO_PKG_VERSION");
-    if styled {
-        format!("{BOLD_ITALIC_CYAN}plim{RESET} {DIM}v{ver}{RESET}")
-    } else {
-        format!("plim v{ver}")
-    }
-}
-
-/// Print the stylized app header line once at startup in normal output mode.
-pub fn print_app_banner(verbosity: OutputVerbosity) {
-    if verbosity != OutputVerbosity::Normal {
-        return;
-    }
-    if io::stdout().is_terminal() && !is_foreground_tty() {
-        return;
-    }
-    let line = format_app_banner(use_ansi_style());
-    write_line(&line);
-}
-
-/// Format the stylized header title line (`♪  Artist - Title (1/18)`), using italic styling
-/// when ANSI is active and falling back cleanly to plain text otherwise.
-pub fn format_track_title_line(
-    path: &Path,
-    track: &TrackInfo,
-    track_idx: usize,
-    total_tracks: usize,
-    styled: bool,
-) -> String {
-    let title = match track.tags.title.as_deref() {
-        Some(t) if !t.trim().is_empty() => t.to_string(),
-        _ => file_label(path),
-    };
-
-    let artist = track
-        .tags
-        .artist
-        .as_deref()
-        .filter(|s| !s.trim().is_empty());
-
-    let queue_suffix = if total_tracks > 1 {
-        format!(" ({}/{})", track_idx + 1, total_tracks)
-    } else {
-        String::new()
-    };
-
-    if styled {
-        match artist {
-            Some(a) => format!(
-                "{CYAN}♪{RESET}  {ITALIC}{a}{RESET} {DIM}-{RESET} {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}"
-            ),
-            None => {
-                format!("{CYAN}♪{RESET}  {BOLD_ITALIC}{title}{RESET}{DIM}{queue_suffix}{RESET}")
-            }
-        }
-    } else {
-        match artist {
-            Some(a) => format!("♪  {a} - {title}{queue_suffix}"),
-            None => format!("♪  {title}{queue_suffix}"),
-        }
-    }
-}
-
-/// Format the optional dim `Album (Date)` subline shown in minimal (`-q`) mode.
-pub fn format_minimal_album_line(track: &TrackInfo, styled: bool) -> Option<String> {
-    let album = track.tags.album.as_deref()?.trim();
-    if album.is_empty() {
-        return None;
-    }
-    let date = track
-        .tags
-        .date
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let text = match date {
-        Some(d) => format!("   {album} ({d})"),
-        None => format!("   {album}"),
-    };
-
-    if styled {
-        Some(format!("{DIM}{text}{RESET}"))
-    } else {
-        Some(text)
-    }
-}
-
-/// Print track header according to the selected output verbosity mode.
-#[allow(clippy::too_many_arguments)]
-pub fn print_track_header(
-    path: &Path,
-    track_idx: usize,
-    total_tracks: usize,
-    track: &TrackInfo,
-    cover: Option<&CoverArt>,
-    cover_displayed: bool,
-    ao: &OutputInfo,
-    verbosity: OutputVerbosity,
-) {
-    if verbosity == OutputVerbosity::SuperMinimal {
-        return;
-    }
-
-    let styled = use_ansi_style();
-    let mut out = io::stdout().lock();
-
-    let title_line = format_track_title_line(path, track, track_idx, total_tracks, styled);
-    let _ = write!(out, "{title_line}\r\n");
-
-    if verbosity == OutputVerbosity::Minimal {
-        if let Some(album_line) = format_minimal_album_line(track, styled) {
-            let _ = write!(out, "{album_line}\r\n");
-        }
-        let _ = out.flush();
-        return;
-    }
-
-    if let Some(c) = cover {
-        let suffix = if cover_displayed {
-            ""
-        } else {
-            " (not displayed)"
-        };
-        if styled {
-            let _ = write!(
-                out,
-                "{CYAN}●{RESET} {BOLD}Image{RESET}  {DIM}'{}' ({} {}x{}){suffix}{RESET}\r\n",
-                c.label, c.format_name, c.width, c.height
-            );
-        } else {
-            let _ = write!(
-                out,
-                "● Image  '{}' ({} {}x{}){suffix}\r\n",
-                c.label, c.format_name, c.width, c.height
-            );
-        }
-    }
-
-    let audio_detail = match track.bitrate_kbps {
-        Some(kbps) => format!(
-            "({} {}ch {} Hz {} kbps)",
-            track.codec_name, track.channels, track.sample_rate, kbps
-        ),
-        None => format!(
-            "({} {}ch {} Hz)",
-            track.codec_name, track.channels, track.sample_rate
-        ),
-    };
-    if styled {
-        let _ = write!(
-            out,
-            "{CYAN}●{RESET} {BOLD}Audio{RESET}  {DIM}{audio_detail}{RESET}\r\n"
-        );
-    } else {
-        let _ = write!(out, "● Audio  {audio_detail}\r\n");
-    }
-
-    if !track.tags.is_empty() {
-        if styled {
-            let _ = write!(out, "{BOLD}File tags:{RESET}\r\n");
-        } else {
-            let _ = write!(out, "File tags:\r\n");
-        }
-        for (key, val) in track.tags.entries() {
-            if styled {
-                let _ = write!(out, "  {CYAN}{key}:{RESET} {val}\r\n");
-            } else {
-                let _ = write!(out, "  {key}: {val}\r\n");
-            }
-        }
-    }
-
-    if styled {
-        let _ = write!(
-            out,
-            "{MAGENTA}AO:{RESET} {DIM}[{}] {}Hz {} {}ch{RESET}\r\n",
-            ao.host_name,
-            ao.sample_rate,
-            ao.channel_layout_name(),
-            ao.channels
-        );
-    } else {
-        let _ = write!(
-            out,
-            "AO: [{}] {}Hz {} {}ch\r\n",
-            ao.host_name,
-            ao.sample_rate,
-            ao.channel_layout_name(),
-            ao.channels
-        );
-    }
-    let _ = out.flush();
-}
-
 /// Format seconds as `HH:MM:SS`.
 pub fn format_time(secs: f64) -> String {
     let clamped = if secs.is_finite() && secs > 0.0 {
@@ -612,141 +355,27 @@ pub fn progress(pos_secs: f64, duration_secs: Option<f64>) -> (f64, Option<u32>)
     }
 }
 
-/// Format the inline `mpv`-style playback status line.
-fn format_status_line(
-    pos_secs: f64,
-    duration_secs: Option<f64>,
-    paused: bool,
-    transient_osd: Option<&str>,
-    styled: bool,
-) -> String {
-    let (pos, pct) = progress(pos_secs, duration_secs);
+/// How long a short status message such as `Volume: 80%` stays on the status line.
+const OSD_DURATION: Duration = Duration::from_millis(1500);
 
-    let prefix = if paused {
-        if styled {
-            format!("{BOLD_MAGENTA}(Paused){RESET} ")
-        } else {
-            "(Paused) ".to_string()
-        }
-    } else {
-        String::new()
-    };
-
-    let mut line = match (duration_secs, pct) {
-        (Some(dur), Some(pct)) => {
-            if styled {
-                format!(
-                    "{prefix}{BOLD}A:{RESET} {} {DIM}/{RESET} {} {DIM}({pct}%){RESET}",
-                    format_time(pos),
-                    format_time(dur)
-                )
-            } else {
-                format!(
-                    "{prefix}A: {} / {} ({pct}%)",
-                    format_time(pos),
-                    format_time(dur)
-                )
-            }
-        }
-        _ => {
-            if styled {
-                format!("{prefix}{BOLD}A:{RESET} {}", format_time(pos))
-            } else {
-                format!("{prefix}A: {}", format_time(pos))
-            }
-        }
-    };
-
-    if let Some(osd) = transient_osd {
-        if styled {
-            line.push_str(&format!("  {YELLOW}{osd}{RESET}"));
-        } else {
-            line.push_str("  ");
-            line.push_str(osd);
-        }
-    }
-
-    line
-}
-
-/// Format the single-line super-minimal status line.
-#[allow(clippy::too_many_arguments)]
-fn format_super_minimal_line(
-    track_label: &str,
-    track_idx: usize,
-    total_tracks: usize,
-    pos_secs: f64,
-    duration_secs: Option<f64>,
-    paused: bool,
-    transient_osd: Option<&str>,
-    styled: bool,
-) -> String {
-    let (pos, pct) = progress(pos_secs, duration_secs);
-
-    let icon = if styled {
-        if paused {
-            format!("{BOLD_MAGENTA}⏸{RESET}")
-        } else {
-            format!("{CYAN}▶{RESET}")
-        }
-    } else if paused {
-        "⏸".to_string()
-    } else {
-        "▶".to_string()
-    };
-
-    let queue_tag = if total_tracks > 1 {
-        format!(" [{}/{}]", track_idx + 1, total_tracks)
-    } else {
-        String::new()
-    };
-
-    let mut line = match (duration_secs, pct) {
-        (Some(dur), Some(pct)) => {
-            if styled {
-                format!(
-                    "{icon} {ITALIC}{track_label}{RESET}{DIM}{queue_tag}{RESET}  {} {DIM}/{RESET} {} {DIM}({pct}%){RESET}",
-                    format_time(pos),
-                    format_time(dur)
-                )
-            } else {
-                format!(
-                    "{icon} {track_label}{queue_tag}  {} / {} ({pct}%)",
-                    format_time(pos),
-                    format_time(dur)
-                )
-            }
-        }
-        _ => {
-            if styled {
-                format!(
-                    "{icon} {ITALIC}{track_label}{RESET}{DIM}{queue_tag}{RESET}  {}",
-                    format_time(pos)
-                )
-            } else {
-                format!("{icon} {track_label}{queue_tag}  {}", format_time(pos))
-            }
-        }
-    };
-
-    if let Some(osd) = transient_osd {
-        if styled {
-            line.push_str(&format!("  {YELLOW}{osd}{RESET}"));
-        } else {
-            line.push_str("  ");
-            line.push_str(osd);
-        }
-    }
-
-    line
-}
-
-/// Manages the in-place `\r` status line, transient OSD messages, and dismissable `?` inline help.
-pub struct StatusLine {
-    verbosity: OutputVerbosity,
-    track_label: String,
-    track_idx: usize,
-    total_tracks: usize,
+/// Everything plim draws in the terminal while it plays: the startup banner, track headers and
+/// dividers, the live `\r` status line with its short messages, the `?` help, and the window
+/// title. The current view's renderer (`view::View`) decides what the text is; `Screen` decides
+/// whether it may be written now: never in `--stdio-ipc` mode (stdout carries JSON), never to a
+/// terminal while plim is a background job, and without cursor control on a dumb terminal.
+pub struct Screen<W: Write = io::Stdout> {
+    out: W,
+    term: Term,
+    mode: OutputVerbosity,
+    /// `--stdio-ipc`: stdout belongs to JSON replies, so nothing is drawn.
+    quiet: bool,
+    stdout_tty: bool,
+    /// Whether plim is the foreground job of its terminal; asked again before every write.
+    foreground: fn() -> bool,
+    // The current track's status line.
+    label: String,
+    index: usize,
+    total: usize,
     transient: Option<(String, Instant)>,
     last_rendered: String,
     last_len: usize,
@@ -754,18 +383,38 @@ pub struct StatusLine {
     help_visible: bool,
 }
 
-impl StatusLine {
-    pub fn new(
-        verbosity: OutputVerbosity,
-        track_label: String,
-        track_idx: usize,
-        total_tracks: usize,
+impl Screen {
+    pub fn new(mode: OutputVerbosity, quiet: bool) -> Self {
+        Self::with_output(
+            io::stdout(),
+            Term::detect(),
+            mode,
+            quiet,
+            io::stdout().is_terminal(),
+            is_foreground_tty,
+        )
+    }
+}
+
+impl<W: Write> Screen<W> {
+    fn with_output(
+        out: W,
+        term: Term,
+        mode: OutputVerbosity,
+        quiet: bool,
+        stdout_tty: bool,
+        foreground: fn() -> bool,
     ) -> Self {
         Self {
-            verbosity,
-            track_label,
-            track_idx,
-            total_tracks,
+            out,
+            term,
+            mode,
+            quiet,
+            stdout_tty,
+            foreground,
+            label: String::new(),
+            index: 0,
+            total: 0,
             transient: None,
             last_rendered: String::new(),
             last_len: 0,
@@ -774,186 +423,216 @@ impl StatusLine {
         }
     }
 
+    pub fn mode(&self) -> OutputVerbosity {
+        self.mode
+    }
+
+    /// Output may be written: not in quiet mode, and to a terminal only from the foreground, so
+    /// we never clobber the user's shell prompt or trigger SIGTTOU when `stty tostop` is set.
+    fn can_write(&self) -> bool {
+        !self.quiet && (!self.stdout_tty || (self.foreground)())
+    }
+
+    /// Keys, the help box and the window title apply: plim is the terminal's foreground job.
+    fn interactive(&self) -> bool {
+        !self.quiet && (self.foreground)()
+    }
+
+    fn emit(&mut self, text: &str) {
+        let _ = self.out.write_all(text.as_bytes());
+        let _ = self.out.flush();
+    }
+
+    /// Print a warning line to stderr, unless in quiet mode.
+    pub fn warn(&self, text: &str) {
+        if !self.quiet {
+            write_warning(text);
+        }
+    }
+
+    /// The `plim vX.Y.Z` line, printed once at startup in views that show it.
+    pub fn banner(&mut self) {
+        if self.can_write() && self.mode.view().banner() {
+            let line = view::banner(self.term) + "\r\n";
+            self.emit(&line);
+        }
+    }
+
+    /// The divider before the next track's output, in views that separate tracks.
+    pub fn track_divider(&mut self) {
+        if self.mode.view().divides_tracks() {
+            self.divider();
+        }
+    }
+
+    fn divider(&mut self) {
+        if self.can_write() {
+            let line = view::divider(self.term) + "\r\n";
+            self.emit(&line);
+        }
+    }
+
+    /// The current view's header for a track.
+    pub fn header(&mut self, track: &TrackHeader<'_>) {
+        if self.can_write() {
+            let text = self.mode.view().header(track, self.term);
+            if !text.is_empty() {
+                self.emit(&text);
+            }
+        }
+    }
+
+    /// Switch to the next view: end the status line and draw a divider; the caller then draws
+    /// the new view's header. `None` in quiet mode, where the view never changes.
+    pub fn cycle_view(&mut self) -> Option<OutputVerbosity> {
+        if self.quiet {
+            return None;
+        }
+        self.finish();
+        self.divider();
+        self.mode = self.mode.next();
+        self.last_rendered.clear();
+        self.show_transient(format!("View: {}", self.mode.label()));
+        Some(self.mode)
+    }
+
+    /// Start a new track's status line.
+    pub fn start_track(&mut self, label: String, index: usize, total: usize) {
+        self.label = label;
+        self.index = index;
+        self.total = total;
+        self.transient = None;
+        self.last_rendered.clear();
+        self.last_len = 0;
+        self.has_printed = false;
+        self.help_visible = false;
+    }
+
     pub fn is_help_visible(&self) -> bool {
         self.help_visible
     }
 
     pub fn set_total_tracks(&mut self, total: usize) {
-        self.total_tracks = total;
+        self.total = total;
         self.last_rendered.clear();
     }
 
-    pub fn set_verbosity(&mut self, verbosity: OutputVerbosity) {
-        self.verbosity = verbosity;
-        self.last_rendered.clear();
+    /// Show a short message (such as `Volume: 80%`) on the status line for a moment.
+    pub fn show_transient(&mut self, msg: impl Into<String>) {
+        self.transient = Some((msg.into(), Instant::now() + OSD_DURATION));
     }
 
-    pub fn show_transient(&mut self, msg: impl Into<String>, duration: Duration) {
-        self.transient = Some((msg.into(), Instant::now() + duration));
-    }
-
-    pub fn render_string(
-        &mut self,
-        pos_secs: f64,
-        duration_secs: Option<f64>,
-        paused: bool,
-    ) -> String {
-        let now = Instant::now();
+    /// Redraw the status line in place when it changed.
+    pub fn update(&mut self, pos_secs: f64, duration_secs: Option<f64>, paused: bool) {
+        if !self.can_write() {
+            return;
+        }
         if let Some((_, expires)) = &self.transient
-            && now >= *expires
+            && Instant::now() >= *expires
         {
             self.transient = None;
         }
-        let osd = self.transient.as_ref().map(|(s, _)| s.as_str());
-        let styled = use_ansi_style();
-
-        match self.verbosity {
-            OutputVerbosity::SuperMinimal => format_super_minimal_line(
-                &self.track_label,
-                self.track_idx,
-                self.total_tracks,
-                pos_secs,
-                duration_secs,
-                paused,
-                osd,
-                styled,
-            ),
-            OutputVerbosity::Normal | OutputVerbosity::Minimal => {
-                format_status_line(pos_secs, duration_secs, paused, osd, styled)
-            }
-        }
-    }
-
-    pub fn update(&mut self, pos_secs: f64, duration_secs: Option<f64>, paused: bool) {
-        // Avoid writing to stdout while backgrounded so we never clobber the user's shell prompt
-        // or trigger SIGTTOU when `stty tostop` is active.
-        if io::stdout().is_terminal() && !is_foreground_tty() {
+        let status = Status {
+            label: &self.label,
+            index: self.index,
+            total: self.total,
+            pos_secs,
+            duration_secs,
+            paused,
+            osd: self.transient.as_ref().map(|(s, _)| s.as_str()),
+        };
+        let line = self.mode.view().status(&status, self.term);
+        if line == self.last_rendered {
             return;
         }
-
-        let line = self.render_string(pos_secs, duration_secs, paused);
-        if line != self.last_rendered {
-            let mut out = io::stdout().lock();
-            if stdout_supports_ansi() {
-                let _ = write!(out, "\r{line}\x1b[K");
-            } else {
-                // Pure CR + space-padding fallback for TERM=dumb / non-ANSI terminals (zero ESC bytes).
-                let cur_len = line.chars().count();
-                let pad = self.last_len.saturating_sub(cur_len);
-                if pad > 0 {
-                    let _ = write!(out, "\r{line}{:pad$}", "");
-                } else {
-                    let _ = write!(out, "\r{line}");
-                }
-                self.last_len = cur_len;
-            }
-            let _ = out.flush();
-            self.last_rendered = line;
-            self.has_printed = true;
-        }
+        let frame = if self.term.ansi() {
+            format!("\r{line}\x1b[K")
+        } else {
+            // No escape bytes: pad with spaces over whatever the previous line left behind.
+            let len = line.chars().count();
+            let pad = self.last_len.saturating_sub(len);
+            self.last_len = len;
+            format!("\r{line}{:pad$}", "")
+        };
+        self.emit(&frame);
+        self.last_rendered = line;
+        self.has_printed = true;
     }
 
-    /// Force redraw of the status line (e.g. after returning from `Ctrl+Z` / `fg`).
+    /// Force a redraw of the status line (e.g. after returning from `Ctrl+Z` / `fg`).
     pub fn invalidate(&mut self) {
         self.last_rendered.clear();
     }
 
-    /// Toggle inline keyboard-controls overlay below the status line without entering alternate screen.
-    /// On non-ANSI (`TERM=dumb`) terminals, prints the help block inline between plain ASCII dividers
-    /// (with zero ESC bytes) and resumes the live status line right underneath.
+    /// Set the terminal window title (OSC 0) from the foreground of an ANSI terminal.
+    pub fn set_title(&mut self, title: &str) {
+        if self.interactive() && self.term.ansi() {
+            let text = format!("\x1b]0;{}\x07", sanitize(title));
+            self.emit(&text);
+        }
+    }
+
+    /// Toggle the key help below the status line, without an alternate screen. A dumb terminal
+    /// gets the help as plain lines, and the status line resumes underneath.
     pub fn toggle_help(&mut self) {
-        if !is_foreground_tty() {
+        if !self.interactive() {
             return;
         }
-        if !stdout_supports_ansi() {
-            self.print_plain_help();
-            return;
-        }
-        if self.help_visible {
+        if !self.term.ansi() {
+            self.finish();
+            let text: String = view::help(self.term)
+                .into_iter()
+                .map(|line| line + "\r\n")
+                .collect();
+            self.emit(&text);
+        } else if self.help_visible {
             self.hide_help();
         } else {
             self.show_help();
         }
     }
 
-    fn print_plain_help(&mut self) {
-        self.finish(true);
-        let mut out = io::stdout().lock();
-        let _ = write!(out, "----------------------------------------\r\n");
-        for (k1, d1, k2, d2) in HELP_ROWS {
-            let _ = write!(out, "  {k1:<9}   {d1:<16}   {k2:<7}   {d2}\r\n");
-        }
-        let _ = write!(out, "----------------------------------------\r\n");
-        let _ = out.flush();
-    }
-
+    /// Draw the help box below the status line, then move back up so the status line keeps
+    /// updating above it.
     fn show_help(&mut self) {
         if self.help_visible {
             return;
         }
-        let styled = use_ansi_style();
-        let mut out = io::stdout().lock();
-        // Ensure status line is printed on the current row first.
+        let mut text = String::new();
         if !self.has_printed {
-            let _ = write!(out, "\r{}\x1b[K", self.last_rendered);
+            text.push_str(&format!("\r{}\x1b[K", self.last_rendered));
             self.has_printed = true;
         }
-        // Print help lines directly below the status line (without trailing newline on the last
-        // line), then move the cursor back up to the status line row so playback status keeps
-        // updating live right above the help box.
-        if styled {
-            let _ = write!(
-                out,
-                "\r\n{DIM}─────────────────────────────────────────────────────────{RESET}\x1b[K"
-            );
-            for (k1, d1, k2, d2) in HELP_ROWS {
-                let _ = write!(
-                    out,
-                    "\r\n  {CYAN}{k1:<9}{RESET}   {d1:<16}   {CYAN}{k2:<7}{RESET}   {d2}\x1b[K"
-                );
-            }
-            let _ = write!(
-                out,
-                "\r\n{DIM}──────────────── Press ? or Esc to dismiss ──────────────{RESET}\x1b[K"
-            );
-        } else {
-            let _ = write!(
-                out,
-                "\r\n─────────────────────────────────────────────────────────\x1b[K"
-            );
-            for (k1, d1, k2, d2) in HELP_ROWS {
-                let _ = write!(out, "\r\n  {k1:<9}   {d1:<16}   {k2:<7}   {d2}\x1b[K");
-            }
-            let _ = write!(
-                out,
-                "\r\n──────────────── Press ? or Esc to dismiss ──────────────\x1b[K"
-            );
+        let lines = view::help(self.term);
+        for line in &lines {
+            text.push_str(&format!("\r\n{line}\x1b[K"));
         }
-        let _ = write!(out, "\x1b[{HELP_LINE_COUNT}A\r{}\x1b[K", self.last_rendered);
-        let _ = out.flush();
+        text.push_str(&format!(
+            "\x1b[{}A\r{}\x1b[K",
+            lines.len(),
+            self.last_rendered
+        ));
+        self.emit(&text);
         self.help_visible = true;
     }
 
-    /// Erase the inline help overlay cleanly and return cursor to the status line row.
+    /// Erase the help box and return to the status line.
     pub fn hide_help(&mut self) {
         if !self.help_visible {
             return;
         }
-        let mut out = io::stdout().lock();
-        // Move down one row (first line of help), clear from cursor to end of screen, move back
-        // up to the status line row, and redraw the status line.
-        let _ = write!(out, "\r\n\x1b[J\x1b[1A\r{}\x1b[K", self.last_rendered);
-        let _ = out.flush();
+        // Down one row (the first help line), clear to the end of the screen, back up to the
+        // status line, and redraw it.
+        let text = format!("\r\n\x1b[J\x1b[1A\r{}\x1b[K", self.last_rendered);
+        self.emit(&text);
         self.help_visible = false;
     }
 
-    /// Commit the current status line with a newline when finishing a track or exiting.
-    pub fn finish(&mut self, newline: bool) {
+    /// End the status line with a newline, when finishing a track, changing view or exiting.
+    pub fn finish(&mut self) {
         self.hide_help();
-        if newline && self.has_printed && (!io::stdout().is_terminal() || is_foreground_tty()) {
-            let mut out = io::stdout().lock();
-            let _ = write!(out, "\r\n");
-            let _ = out.flush();
+        if self.has_printed && self.can_write() {
+            self.emit("\r\n");
             self.has_printed = false;
             self.last_rendered.clear();
             self.last_len = 0;
@@ -1021,45 +700,125 @@ mod tests {
         assert_eq!(format_time(3661.0), "01:01:01");
     }
 
+    /// A track whose tags, file name and cover label carry escape sequences (raw, as if a
+    /// decoder path forgot to sanitize), or a clean one.
+    fn sample_track(crafted: bool) -> (std::path::PathBuf, TrackInfo, crate::cover::CoverArt) {
+        let (path, tags, cover_label) = if crafted {
+            (
+                "/music/\x1b[2Jnamed.flac",
+                TrackTags {
+                    artist: Some("\x1b[31mBand\u{9b}31m".into()),
+                    title: Some("Evil\x1b]0;pwned\x07 Song".into()),
+                    album: Some("Album\x1bP+q\x1b\\".into()),
+                    date: Some("2024\r\n".into()),
+                    ..Default::default()
+                },
+                "cover\x1b]0;pwned\x07.png",
+            )
+        } else {
+            (
+                "/music/01.flac",
+                TrackTags {
+                    artist: Some("Band".into()),
+                    title: Some("Song".into()),
+                    album: Some("Album".into()),
+                    date: Some("2024".into()),
+                    ..Default::default()
+                },
+                "cover.png",
+            )
+        };
+        let info = TrackInfo {
+            codec_name: "flac".into(),
+            sample_rate: 44100,
+            channels: 2,
+            duration_secs: Some(200.0),
+            bitrate_kbps: Some(900),
+            tags,
+            embedded_cover: None,
+        };
+        let cover = crate::cover::CoverArt {
+            label: cover_label.into(),
+            format_name: "png".into(),
+            width: 1,
+            height: 1,
+            image: image::DynamicImage::new_rgb8(1, 1),
+        };
+        (path.into(), info, cover)
+    }
+
+    /// Everything a foreground session writes in one view: banner, header, status redraws with
+    /// short messages and a pause, help, title, a view change and the end of the track.
+    fn session_bytes(term: Term, mode: OutputVerbosity, crafted: bool) -> String {
+        let (path, info, cover) = sample_track(crafted);
+        let ao = crate::audio::OutputInfo {
+            host_name: "coreaudio".into(),
+            device_name: "Speakers".into(),
+            sample_rate: 44100,
+            channels: 2,
+        };
+        let header = TrackHeader {
+            path: &path,
+            info: &info,
+            index: 0,
+            total: 2,
+            cover: Some(&cover),
+            cover_displayed: false,
+            ao: &ao,
+        };
+        let mut screen = Screen::with_output(Vec::new(), term, mode, false, true, || true);
+        screen.banner();
+        screen.header(&header);
+        screen.start_track(track_short_label(&path, &info), 0, 2);
+        screen.update(1.0, Some(200.0), false);
+        screen.show_transient("Volume: 80%");
+        screen.update(2.0, Some(200.0), true);
+        screen.set_title(&format_titlebar(&path, &info, 0, 2, 2.0, Some(200.0), true));
+        screen.toggle_help();
+        screen.update(3.0, None, false);
+        screen.toggle_help();
+        screen.cycle_view();
+        screen.header(&header);
+        screen.update(4.0, Some(200.0), false);
+        screen.track_divider();
+        screen.finish();
+        String::from_utf8(screen.out).unwrap()
+    }
+
+    const VIEWS: [OutputVerbosity; 3] = [
+        OutputVerbosity::Normal,
+        OutputVerbosity::Minimal,
+        OutputVerbosity::SuperMinimal,
+    ];
+
     #[test]
-    fn format_status_line_variants() {
-        assert_eq!(
-            format_status_line(11.0, Some(300.0), false, None, false),
-            "A: 00:00:11 / 00:05:00 (4%)"
-        );
-        assert_eq!(
-            format_status_line(11.0, Some(300.0), true, None, false),
-            "(Paused) A: 00:00:11 / 00:05:00 (4%)"
-        );
-        assert_eq!(
-            format_status_line(11.0, Some(300.0), false, Some("Volume: 85%"), false),
-            "A: 00:00:11 / 00:05:00 (4%)  Volume: 85%"
-        );
-        assert_eq!(
-            format_status_line(11.0, None, false, None, false),
-            "A: 00:00:11"
-        );
+    fn dumb_terminal_gets_no_escape_bytes() {
+        for mode in VIEWS {
+            for crafted in [false, true] {
+                let out = session_bytes(Term::Dumb, mode, crafted);
+                assert!(
+                    !out.contains('\x1b'),
+                    "{mode:?}, crafted={crafted}: {out:?}"
+                );
+                // The help and the status line were really written.
+                assert!(out.contains("Toggle help") && out.contains("00:00:04"));
+            }
+        }
     }
 
     #[test]
-    fn format_super_minimal_line_variants() {
-        assert_eq!(
-            format_super_minimal_line("Artist - Song", 0, 1, 11.0, Some(300.0), false, None, false),
-            "▶ Artist - Song  00:00:11 / 00:05:00 (4%)"
-        );
-        assert_eq!(
-            format_super_minimal_line(
-                "Artist - Song",
-                1,
-                10,
-                11.0,
-                Some(300.0),
-                true,
-                Some("Volume: 80%"),
-                false
-            ),
-            "⏸ Artist - Song [2/10]  00:00:11 / 00:05:00 (4%)  Volume: 80%"
-        );
+    fn file_text_cannot_inject_terminal_sequences() {
+        for term in [Term::Color, Term::Mono, Term::Dumb] {
+            for mode in VIEWS {
+                let out = session_bytes(term, mode, true);
+                for injected in ["pwned", "\x1b[2J", "\x1b[31m", "\u{9b}", "\x1bP", "2024\r"] {
+                    assert!(
+                        !out.contains(injected),
+                        "{term:?} {mode:?} let {injected:?} through: {out:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1119,66 +878,6 @@ mod tests {
             ),
             "▶ demo_track (50%)"
         );
-    }
-
-    #[test]
-    fn format_track_title_line_plain_and_styled() {
-        let info = TrackInfo {
-            codec_name: "mp3".into(),
-            sample_rate: 48000,
-            channels: 2,
-            duration_secs: Some(300.0),
-            bitrate_kbps: Some(320),
-            tags: TrackTags {
-                artist: Some("Machine Girl".into()),
-                title: Some("Glass Ocean".into()),
-                ..Default::default()
-            },
-            embedded_cover: None,
-        };
-        assert_eq!(
-            format_track_title_line(Path::new("01.mp3"), &info, 0, 18, false),
-            "♪  Machine Girl - Glass Ocean (1/18)"
-        );
-        let styled = format_track_title_line(Path::new("01.mp3"), &info, 0, 1, true);
-        assert!(styled.contains("\x1b[3mMachine Girl\x1b[0m"));
-        assert!(styled.contains("\x1b[1;3mGlass Ocean\x1b[0m"));
-    }
-
-    #[test]
-    fn format_minimal_album_line_variants() {
-        let mut info = TrackInfo {
-            codec_name: "mp3".into(),
-            sample_rate: 48000,
-            channels: 2,
-            duration_secs: None,
-            bitrate_kbps: None,
-            tags: TrackTags {
-                album: Some("Neon White OST 1 - The Wicked Heart".into()),
-                date: Some("2022".into()),
-                ..Default::default()
-            },
-            embedded_cover: None,
-        };
-        assert_eq!(
-            format_minimal_album_line(&info, false).as_deref(),
-            Some("   Neon White OST 1 - The Wicked Heart (2022)")
-        );
-        info.tags.date = None;
-        assert_eq!(
-            format_minimal_album_line(&info, false).as_deref(),
-            Some("   Neon White OST 1 - The Wicked Heart")
-        );
-        info.tags.album = None;
-        assert_eq!(format_minimal_album_line(&info, false), None);
-    }
-
-    #[test]
-    fn format_app_banner_plain_and_styled() {
-        let plain = format_app_banner(false);
-        assert_eq!(plain, format!("plim v{}", env!("CARGO_PKG_VERSION")));
-        let styled = format_app_banner(true);
-        assert!(styled.contains("\x1b[1;3;36mplim\x1b[0m"));
     }
 
     #[test]

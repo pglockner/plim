@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(tags.title.as_deref(), Some("Song"));
         assert_eq!(tags.artist.as_deref(), Some("Band"));
 
-        let line = crate::ui::format_track_title_line(&tmp_path, &decoder.info, 0, 1, false);
+        let line = crate::view::title_line(&tmp_path, &decoder.info, 0, 1, crate::view::Term::Dumb);
         assert_eq!(line, "♪  Band - Song");
     }
 

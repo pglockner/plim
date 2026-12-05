@@ -24,12 +24,12 @@ pub enum CoverMode {
 
 impl CoverMode {
     /// Whether cover art is shown in the given view: the window in every view, inline art only
-    /// in the normal view (minimal and single-line views suppress it).
+    /// in views that draw it (the normal view; minimal and single-line suppress it).
     pub fn shows_cover(self, verbosity: OutputVerbosity) -> bool {
         match self {
             Self::None => false,
             Self::Window => true,
-            Self::Terminal => verbosity == OutputVerbosity::Normal,
+            Self::Terminal => verbosity.view().inline_cover(),
         }
     }
 }

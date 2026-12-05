@@ -100,7 +100,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
+          tag="${GITHUB_REF_NAME//\//-}"
           stage="plim-${tag}-${{ matrix.target }}"
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/plim" "$stage/plim"
@@ -111,7 +111,7 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:GITHUB_REF_NAME.Replace('/', '-')
           $stage = "plim-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/plim.exe" "$stage/plim.exe"
@@ -125,7 +125,6 @@ jobs:
 
   publish:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -173,7 +172,10 @@ jobs:
               pathlib.Path("release-notes.md").write_text(body + "\n", encoding="utf-8")
           PY
 
+      # Only this step needs a tag, so a hand-started run is a full dry run:
+      # it downloads the archives and writes SHA256SUMS.txt but publishes nothing.
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}

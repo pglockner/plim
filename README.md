@@ -23,7 +23,7 @@ Play local audio like `mpv` — with no FFmpeg, no TUI, and no background daemon
 - **Consistent interface across platforms:** The same single binary, CLI flags, inline output, and keybindings across macOS, Linux, and Windows (unlike OS-specific tools like `afplay` or `aplay`). `Ctrl+Z`, `plim ctl` and `--ipc` are macOS and Linux only; `--stdio-ipc` works everywhere.
 - **Clean inline output, never a TUI:** Never enters the alternate screen buffer or hijacks scrollback. Choose between full `mpv`-style output, `--minimal` (`-q`), or single-line `--super-minimal` (`-Q`).
 - **Single self-contained binary:** 100% pure-Rust decoding (`symphonia` + `symphonia-opus`) with **zero FFmpeg, GStreamer, VLC, or external C codec libraries**.
-- **Native album art:** Inline terminal graphics for Kitty, Ghostty, iTerm2, WezTerm, Konsole, and Sixel terminals—or a lightweight draggable borderless window via `--cover=window` (CPU-rendered, zero GPU stack).
+- **Native album art:** Inline terminal graphics for Kitty, Ghostty, Rex, iTerm2, WezTerm, Konsole, and Sixel terminals (others via `--graphics`)—or a lightweight draggable borderless window via `--cover=window` (CPU-rendered, zero GPU stack).
 - **Real terminal ergonomics:** `mpv`-style keybindings, dismissable `?` inline help without interrupting playback, dynamic `▶ Artist - Title (XX%)` titlebar, and native Unix background playback (`&` and `Ctrl+Z` → `bg`/`fg`).
 - **Scriptable & agent-friendly control API:** Built-in local JSON IPC (`plim ctl`) and `--stdio-ipc` let shell scripts, status bars, wrappers, and AI agent sessions inspect playback, control volume/seeking, and mutate queues—strictly local-only, remote-host aware, and still with no background daemon.
 
@@ -88,6 +88,7 @@ Directories are scanned recursively and played in natural order (`2 - Track.flac
 | --- | --- |
 | `--cover <terminal\|window\|none>` | Cover art display mode (default: `terminal`) |
 | `--no-cover` | Disable cover art (shorthand for `--cover=none`) |
+| `--graphics <auto\|probe\|kitty\|iterm2\|sixel>` | Image protocol for inline cover art (default: `auto`; see below) |
 | `-q`, `--minimal`, `--quiet` | Minimal output (track header + progress line only) |
 | `-Q`, `--super-minimal`, `--single-line` | One compact line per track updated in place |
 | `--shuffle` | Shuffle the playback queue |
@@ -97,6 +98,16 @@ Directories are scanned recursively and played in natural order (`2 - Track.flac
 | `--ipc <PATH>` | Bind an explicit local Unix socket path for JSON IPC |
 | `--no-ipc` | Disable the default per-PID local IPC socket |
 | `--stdio-ipc` | Read JSON-lines commands on stdin and write JSON responses on stdout |
+
+### Inline Cover Art
+
+By default (`--graphics auto`), plim recognizes these terminals from their environment variables:
+
+- **Kitty graphics:** Kitty, Ghostty, Rex, and Konsole 22.04+
+- **iTerm2 images:** iTerm2, WezTerm, mintty, Tabby, and Rio
+- **Sixel:** foot, mlterm, yaft, Contour, Black Box, and any `TERM` containing `sixel`
+
+Elsewhere, including over `ssh` (which doesn't pass those variables on), name the protocol with `--graphics kitty`, `iterm2`, or `sixel`. Or use `--graphics probe` to let plim ask the terminal: this adds up to half a second at startup and can briefly show stray text in a terminal that doesn't understand the query. macOS Terminal.app can't show inline images; use `--cover=window` there.
 
 ## Keyboard Controls
 

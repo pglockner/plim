@@ -475,7 +475,21 @@ impl<W: Write> Screen<W> {
     /// The current view's header for a track.
     pub fn header(&mut self, track: &TrackHeader<'_>) {
         if self.can_write() {
-            let text = self.mode.view().header(track, self.term);
+            let mut text = self.mode.view().header(track, self.term);
+            if text.is_empty() && !self.stdout_tty {
+                // A view that is only the live line gets no redraws off a terminal, so name the
+                // track once as it starts: the window title's text, no styling.
+                let title = format_titlebar(
+                    track.path,
+                    track.info,
+                    track.index,
+                    track.total,
+                    0.0,
+                    None,
+                    false,
+                );
+                text = sanitize(&title) + "\r\n";
+            }
             if !text.is_empty() {
                 self.emit(&text);
             }
@@ -524,7 +538,8 @@ impl<W: Write> Screen<W> {
 
     /// Redraw the status line in place when it changed.
     pub fn update(&mut self, pos_secs: f64, duration_secs: Option<f64>, paused: bool) {
-        if !self.can_write() {
+        // The live line is for a terminal: piped or redirected output gets no `\r` redraws.
+        if !self.can_write() || !self.stdout_tty {
             return;
         }
         if let Some((_, expires)) = &self.transient
@@ -755,6 +770,14 @@ mod tests {
         )
     }
 
+    /// Everything a session writes when stdout is piped or redirected.
+    fn piped_bytes(mode: OutputVerbosity, crafted: bool) -> String {
+        play_session(
+            Screen::with_output(Vec::new(), Term::Dumb, mode, false, false, || true),
+            crafted,
+        )
+    }
+
     /// Drive a screen through banner, header, status redraws with short messages and a pause,
     /// title, help on and off, a view change and the end of the track; return what it wrote.
     fn play_session(mut screen: Screen<Vec<u8>>, crafted: bool) -> String {
@@ -827,10 +850,21 @@ mod tests {
     }
 
     #[test]
+    fn piped_output_has_no_live_line() {
+        for mode in VIEWS {
+            let out = piped_bytes(mode, false);
+            assert!(!out.contains("00:00:0"), "{mode:?}: {out:?}");
+        }
+        // The single-line view still names the track, once, as it starts.
+        let out = piped_bytes(OutputVerbosity::SuperMinimal, false);
+        assert!(out.starts_with("▶ Band - Song [1/2]\r\n"), "{out:?}");
+    }
+
+    #[test]
     fn file_text_cannot_inject_terminal_sequences() {
         for term in [Term::Color, Term::Mono, Term::Dumb] {
             for mode in VIEWS {
-                let out = session_bytes(term, mode, true);
+                let out = session_bytes(term, mode, true) + &piped_bytes(mode, true);
                 for injected in ["pwned", "\x1b[2J", "\x1b[31m", "\u{9b}", "\x1bP", "2024\r"] {
                     assert!(
                         !out.contains(injected),

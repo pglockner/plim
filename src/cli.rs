@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -408,9 +410,33 @@ fn natural_path_cmp(a: &Path, b: &Path) -> Ordering {
     natural_cmp(&sa, &sb)
 }
 
-fn collect_dir_audio_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?
+/// The tracks found for a list of inputs, plus the directories that had to be skipped.
+#[derive(Debug, Default)]
+pub struct Resolved {
+    pub tracks: Vec<PathBuf>,
+    /// `'<dir>': <reason>` for each directory that could not be read.
+    pub skipped: Vec<String>,
+}
+
+impl Resolved {
+    /// The `plim: skipping '<dir>': <reason>` line to print for each skipped directory.
+    pub fn skip_notices(&self) -> Vec<String> {
+        self.skipped
+            .iter()
+            .map(|s| format!("plim: skipping {s}"))
+            .collect()
+    }
+}
+
+/// Queue the audio files under `dir` in natural order. `seen` holds the real (canonical) path
+/// of every directory already scanned, so a symlink loop, or a second link to the same folder,
+/// is scanned once. A subdirectory that cannot be read is noted in `found.skipped` and passed
+/// over; only `dir` itself failing is an error.
+fn scan_dir(dir: &Path, seen: &mut HashSet<PathBuf>, found: &mut Resolved) -> io::Result<()> {
+    if !seen.insert(dir.canonicalize()?) {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|res| res.ok().map(|entry| entry.path()))
         .collect();
 
@@ -425,14 +451,21 @@ fn collect_dir_audio_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Str
                 .map(|n| n.starts_with('.'))
                 .unwrap_or(false);
             if !is_hidden {
-                collect_dir_audio_files(&entry, out)?;
+                scan_subdir(&entry, seen, found);
             }
         } else if entry.is_file() && is_audio_file(&entry) {
-            out.push(entry);
+            found.tracks.push(entry);
         }
     }
 
     Ok(())
+}
+
+/// Scan a directory that was found rather than named: if it cannot be read, note it and go on.
+fn scan_subdir(dir: &Path, seen: &mut HashSet<PathBuf>, found: &mut Resolved) {
+    if let Err(e) = scan_dir(dir, seen, found) {
+        found.skipped.push(format!("'{}': {e}", dir.display()));
+    }
 }
 
 fn has_glob_meta(s: &str) -> bool {
@@ -440,16 +473,20 @@ fn has_glob_meta(s: &str) -> bool {
 }
 
 /// Resolve CLI input arguments (files, directories, and glob patterns) into an ordered track list.
-pub fn resolve_inputs(inputs: &[String]) -> Result<Vec<PathBuf>, String> {
-    let mut tracks = Vec::new();
+/// A named file is queued whatever its extension; directories contribute only audio files.
+pub fn resolve_inputs(inputs: &[String]) -> Result<Resolved, String> {
+    let mut found = Resolved::default();
 
     for raw in inputs {
+        // Each argument is its own walk: naming the same folder twice still queues it twice.
+        let mut seen = HashSet::new();
         let path = Path::new(raw);
         if path.exists() {
             if path.is_dir() {
-                collect_dir_audio_files(path, &mut tracks)?;
+                scan_dir(path, &mut seen, &mut found)
+                    .map_err(|e| format!("failed to read directory '{}': {e}", path.display()))?;
             } else if path.is_file() {
-                tracks.push(path.to_path_buf());
+                found.tracks.push(path.to_path_buf());
             }
         } else if has_glob_meta(raw) {
             let mut matched: Vec<PathBuf> = glob::glob(raw)
@@ -464,9 +501,9 @@ pub fn resolve_inputs(inputs: &[String]) -> Result<Vec<PathBuf>, String> {
 
             for m in matched {
                 if m.is_dir() {
-                    collect_dir_audio_files(&m, &mut tracks)?;
+                    scan_subdir(&m, &mut seen, &mut found);
                 } else if m.is_file() {
-                    tracks.push(m);
+                    found.tracks.push(m);
                 }
             }
         } else {
@@ -474,11 +511,19 @@ pub fn resolve_inputs(inputs: &[String]) -> Result<Vec<PathBuf>, String> {
         }
     }
 
-    if tracks.is_empty() {
-        return Err("no supported audio files found".to_string());
+    if found.tracks.is_empty() {
+        // When unreadable directories are why nothing was found, say which.
+        let mut err = "no supported audio files found".to_string();
+        if let Some(first) = found.skipped.first() {
+            err.push_str(&format!("; could not read {first}"));
+            if found.skipped.len() > 1 {
+                err.push_str(&format!(" and {} more", found.skipped.len() - 1));
+            }
+        }
+        return Err(err);
     }
 
-    Ok(tracks)
+    Ok(found)
 }
 
 /// Simple, deterministic-when-seeded Fisher-Yates shuffle using SplitMix64 (zero extra crates).
@@ -785,12 +830,97 @@ mod tests {
 
         let resolved = resolve_inputs(&[dir.to_string_lossy().into_owned()]).unwrap();
         let names: Vec<String> = resolved
+            .tracks
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["1.mp3", "2.flac", "10.flac"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fresh, empty temp directory unique to one test.
+    #[cfg(unix)]
+    fn scratch_dir(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("plim_{test}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_scans_each_directory_once() {
+        let root = scratch_dir("symlink_loop");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a/1.mp3"), b"stub").unwrap();
+        std::fs::write(root.join("b/2.mp3"), b"stub").unwrap();
+        // `a/up` leads back to the root, which used to be walked again until the path grew
+        // too long; `c` is a second name for `b`.
+        std::os::unix::fs::symlink(&root, root.join("a/up")).unwrap();
+        std::os::unix::fs::symlink(root.join("b"), root.join("c")).unwrap();
+
+        let found = resolve_inputs(&[root.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(
+            found.tracks,
+            vec![root.join("a/1.mp3"), root.join("b/2.mp3")]
+        );
+        assert!(found.skipped.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subdirectory_is_skipped_with_a_note() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // root/2.mp3 next to root/locked/1.mp3; root/only/locked/3.mp3 alone.
+        let root = scratch_dir("unreadable_subdir");
+        let locked = root.join("locked");
+        let only = root.join("only");
+        let locked_alone = only.join("locked");
+        for (dir, file) in [(&locked, "1.mp3"), (&locked_alone, "3.mp3")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(file), b"stub").unwrap();
+        }
+        std::fs::write(root.join("2.mp3"), b"stub").unwrap();
+        let set_mode = |mode| {
+            for dir in [&locked, &locked_alone] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        set_mode(0o000);
+
+        // Root ignores directory permissions, so there is nothing to test there.
+        let readable_anyway = std::fs::read_dir(&locked).is_ok();
+        let with_sibling = resolve_inputs(&[root.to_string_lossy().into_owned()]);
+        let alone = resolve_inputs(&[only.to_string_lossy().into_owned()]);
+        set_mode(0o755);
+        let _ = std::fs::remove_dir_all(&root);
+        if readable_anyway {
+            return;
+        }
+
+        // The rest is still queued, and each unreadable directory gets one notice.
+        let found = with_sibling.unwrap();
+        assert_eq!(found.tracks, vec![root.join("2.mp3")]);
+        let notices = found.skip_notices();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[0].starts_with(&format!("plim: skipping '{}': ", locked.display())),
+            "{notices:?}"
+        );
+        // When nothing else is left, the error still says which directory was unreadable.
+        let err = alone.unwrap_err();
+        assert!(
+            err.starts_with(&format!(
+                "no supported audio files found; could not read '{}': ",
+                locked_alone.display()
+            )),
+            "{err}"
+        );
     }
 
     #[test]

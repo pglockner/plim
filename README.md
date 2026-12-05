@@ -67,7 +67,7 @@ plim track.mp3
 plim *.flac
 plim album_dir/
 plim --shuffle --loop ~/Music/playlist/
-plim --start 1:30 --volume 85 track.opus
+plim --start=1:30 --volume=85 track.opus
 plim --cover=window album_dir/
 plim -q album_dir/                # minimal output
 plim -Q album_dir/                # single-line output
@@ -101,13 +101,13 @@ Directories are scanned recursively and played in natural order (`2 - Track.flac
 
 ### Inline Cover Art
 
-By default (`--graphics auto`), plim recognizes these terminals from their environment variables:
+By default (`--graphics=auto`), plim recognizes these terminals from their environment variables:
 
 - **Kitty graphics:** Kitty, Ghostty, Rex, and Konsole 22.04+
 - **iTerm2 images:** iTerm2, WezTerm, mintty, Tabby, and Rio
 - **Sixel:** foot, mlterm, yaft, Contour, Black Box, and any `TERM` containing `sixel`
 
-Elsewhere, including over `ssh` (which doesn't pass those variables on), name the protocol with `--graphics kitty`, `iterm2`, or `sixel`. Or, on macOS and Linux, use `--graphics probe` to let plim ask the terminal: this adds up to half a second at startup and can briefly show stray text in a terminal that doesn't understand the query. macOS Terminal.app can't show inline images; use `--cover=window` there.
+Elsewhere, including over `ssh` (which doesn't pass those variables on), name the protocol with `--graphics=kitty`, `--graphics=iterm2`, or `--graphics=sixel`. Or, on macOS and Linux, use `--graphics=probe` to let plim ask the terminal: this adds up to half a second at startup and can briefly show stray text in a terminal that doesn't understand the query. macOS Terminal.app can't show inline images; use `--cover=window` there.
 
 ## Keyboard Controls
 
@@ -159,7 +159,7 @@ plim ctl append bonus.flac    # append local files/dirs to the live queue
 plim ctl load other_album/    # replace the queue and start playing immediately
 ```
 
-Use `--pid <PID>` or `--socket <PATH>` to target a specific instance when multiple `plim` processes are running; an instance started with `--ipc <PATH>` is reached only with `--socket`. The `--ipc` socket's directory must already be private (`0700`, yours, not a symlink).
+Use `--pid=<PID>` or `--socket=<PATH>` to target a specific instance when multiple `plim` processes are running; an instance started with `--ipc=<PATH>` is reached only with `--socket`. The `--ipc` socket's directory must already be private (`0700`, yours, not a symlink).
 
 ### Embedded Child-Process Mode (`--stdio-ipc`)
 

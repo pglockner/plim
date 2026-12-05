@@ -196,7 +196,7 @@ fn run_player(
     let (ipc_tx, ipc_rx) = mpsc::channel::<IpcEnvelope>();
 
     // Start local Unix socket IPC:
-    // - Explicit `--ipc <PATH>` is fatal if bind fails.
+    // - Explicit `--ipc=<PATH>` is fatal if bind fails.
     // - The default per-PID socket never prevents playback (read-only sandboxes, unsafe runtime
     //   dir): a refusal is reported in one line and playback continues without it.
     let _ipc_server = if opts.no_ipc {
@@ -249,7 +249,7 @@ fn run_player(
     let fg_input_enabled = Arc::new(AtomicBool::new(initial_fg));
 
     // Choose the inline image protocol once, before the input thread starts reading stdin, so a
-    // `--graphics probe` query (Kitty graphics + DA1) cannot race keyboard input. This also runs
+    // `--graphics=probe` query (Kitty graphics + DA1) cannot race keyboard input. This also runs
     // in the minimal and single-line views, which draw no art at start: `v` can switch to the
     // normal view later, when stdin already belongs to the input thread.
     let terminal_graphics = opts.graphics.map_or(TerminalGraphics::None, |mode| {

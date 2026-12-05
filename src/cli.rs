@@ -36,6 +36,22 @@ impl CoverMode {
     }
 }
 
+/// How inline cover art picks its image protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GraphicsMode {
+    /// Known terminals, recognized from environment variables.
+    Auto,
+    /// Like auto, then ask an unrecognized terminal (macOS and Linux; short delay; may print
+    /// stray text).
+    Probe,
+    /// Kitty graphics protocol.
+    Kitty,
+    /// iTerm2 inline images.
+    Iterm2,
+    /// Sixel.
+    Sixel,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputVerbosity {
     /// Full mpv-style track info, tags, AO line, and status line.
@@ -174,6 +190,10 @@ pub struct Args {
     #[arg(long)]
     pub no_cover: bool,
 
+    /// Image protocol for inline cover art
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = GraphicsMode::Auto)]
+    pub graphics: GraphicsMode,
+
     /// Shuffle the playback queue
     #[arg(long)]
     pub shuffle: bool,
@@ -230,6 +250,12 @@ impl Args {
             CoverMode::Terminal if self.stdio_ipc => CoverMode::None,
             mode => mode,
         }
+    }
+
+    /// The image protocol choice, or `None` when this run draws no inline art (so `--graphics`
+    /// is a no-op with `--cover=window`, `--no-cover`, or `--stdio-ipc`).
+    pub fn graphics_mode(&self) -> Option<GraphicsMode> {
+        (self.cover_mode() == CoverMode::Terminal).then_some(self.graphics)
     }
 }
 
@@ -706,6 +732,23 @@ mod tests {
         let stdio_win =
             Args::try_parse_from(["plim", "--stdio-ipc", "--cover=window", "a.mp3"]).unwrap();
         assert_eq!(stdio_win.cover_mode(), CoverMode::Window);
+    }
+
+    #[test]
+    fn graphics_mode_applies_only_to_inline_cover() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["plim"];
+            argv.extend_from_slice(extra);
+            argv.push("a.mp3");
+            Args::try_parse_from(argv).unwrap().graphics_mode()
+        };
+        assert_eq!(parse(&[]), Some(GraphicsMode::Auto));
+        assert_eq!(parse(&["--graphics", "probe"]), Some(GraphicsMode::Probe));
+        assert_eq!(parse(&["--graphics=iterm2"]), Some(GraphicsMode::Iterm2));
+        // No inline art, so nothing to choose and nothing to probe.
+        assert_eq!(parse(&["--graphics", "probe", "--cover=window"]), None);
+        assert_eq!(parse(&["--graphics", "kitty", "--no-cover"]), None);
+        assert_eq!(parse(&["--graphics", "probe", "--stdio-ipc"]), None);
     }
 
     #[test]

@@ -400,11 +400,17 @@ fn dispatch_request(
         IpcRequest::Prev => send_action(action_tx, IpcAction::PrevTrack),
         IpcRequest::Jump { index } => send_action(action_tx, IpcAction::Jump(index)),
         IpcRequest::Append { paths } => match validate_local_paths(&paths) {
-            Ok(found) => send_with_notes(action_tx, IpcAction::Append(found.tracks), found.skipped),
+            Ok(found) => {
+                let notes = found.skip_notices();
+                send_with_notes(action_tx, IpcAction::Append(found.tracks), notes)
+            }
             Err(e) => IpcResponse::err(e),
         },
         IpcRequest::Load { paths } => match validate_local_paths(&paths) {
-            Ok(found) => send_with_notes(action_tx, IpcAction::Load(found.tracks), found.skipped),
+            Ok(found) => {
+                let notes = found.skip_notices();
+                send_with_notes(action_tx, IpcAction::Load(found.tracks), notes)
+            }
             Err(e) => IpcResponse::err(e),
         },
     }

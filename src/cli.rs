@@ -410,12 +410,22 @@ fn natural_path_cmp(a: &Path, b: &Path) -> Ordering {
     natural_cmp(&sa, &sb)
 }
 
-/// The tracks found for a list of inputs, plus a note for each directory that was skipped.
+/// The tracks found for a list of inputs, plus the directories that had to be skipped.
 #[derive(Debug, Default)]
 pub struct Resolved {
     pub tracks: Vec<PathBuf>,
-    /// One `plim: skipping '<dir>': <reason>` line per directory that could not be read.
+    /// `'<dir>': <reason>` for each directory that could not be read.
     pub skipped: Vec<String>,
+}
+
+impl Resolved {
+    /// The `plim: skipping '<dir>': <reason>` line to print for each skipped directory.
+    pub fn skip_notices(&self) -> Vec<String> {
+        self.skipped
+            .iter()
+            .map(|s| format!("plim: skipping {s}"))
+            .collect()
+    }
 }
 
 /// Queue the audio files under `dir` in natural order. `seen` holds the real (canonical) path
@@ -454,9 +464,7 @@ fn scan_dir(dir: &Path, seen: &mut HashSet<PathBuf>, found: &mut Resolved) -> io
 /// Scan a directory that was found rather than named: if it cannot be read, note it and go on.
 fn scan_subdir(dir: &Path, seen: &mut HashSet<PathBuf>, found: &mut Resolved) {
     if let Err(e) = scan_dir(dir, seen, found) {
-        found
-            .skipped
-            .push(format!("plim: skipping '{}': {e}", dir.display()));
+        found.skipped.push(format!("'{}': {e}", dir.display()));
     }
 }
 
@@ -504,7 +512,15 @@ pub fn resolve_inputs(inputs: &[String]) -> Result<Resolved, String> {
     }
 
     if found.tracks.is_empty() {
-        return Err("no supported audio files found".to_string());
+        // When unreadable directories are why nothing was found, say which.
+        let mut err = "no supported audio files found".to_string();
+        if let Some(first) = found.skipped.first() {
+            err.push_str(&format!("; could not read {first}"));
+            if found.skipped.len() > 1 {
+                err.push_str(&format!(" and {} more", found.skipped.len() - 1));
+            }
+        }
+        return Err(err);
     }
 
     Ok(found)
@@ -860,29 +876,50 @@ mod tests {
     fn unreadable_subdirectory_is_skipped_with_a_note() {
         use std::os::unix::fs::PermissionsExt;
 
+        // root/2.mp3 next to root/locked/1.mp3; root/only/locked/3.mp3 alone.
         let root = scratch_dir("unreadable_subdir");
         let locked = root.join("locked");
-        std::fs::create_dir_all(&locked).unwrap();
-        std::fs::write(locked.join("1.mp3"), b"stub").unwrap();
+        let only = root.join("only");
+        let locked_alone = only.join("locked");
+        for (dir, file) in [(&locked, "1.mp3"), (&locked_alone, "3.mp3")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(file), b"stub").unwrap();
+        }
         std::fs::write(root.join("2.mp3"), b"stub").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let set_mode = |mode| {
+            for dir in [&locked, &locked_alone] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        set_mode(0o000);
 
         // Root ignores directory permissions, so there is nothing to test there.
         let readable_anyway = std::fs::read_dir(&locked).is_ok();
-        let found = resolve_inputs(&[root.to_string_lossy().into_owned()]);
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let with_sibling = resolve_inputs(&[root.to_string_lossy().into_owned()]);
+        let alone = resolve_inputs(&[only.to_string_lossy().into_owned()]);
+        set_mode(0o755);
         let _ = std::fs::remove_dir_all(&root);
         if readable_anyway {
             return;
         }
 
-        let found = found.unwrap();
+        // The rest is still queued, and each unreadable directory gets one notice.
+        let found = with_sibling.unwrap();
         assert_eq!(found.tracks, vec![root.join("2.mp3")]);
-        assert_eq!(found.skipped.len(), 1);
+        let notices = found.skip_notices();
+        assert_eq!(notices.len(), 2, "{notices:?}");
         assert!(
-            found.skipped[0].starts_with(&format!("plim: skipping '{}': ", locked.display())),
-            "{:?}",
-            found.skipped
+            notices[0].starts_with(&format!("plim: skipping '{}': ", locked.display())),
+            "{notices:?}"
+        );
+        // When nothing else is left, the error still says which directory was unreadable.
+        let err = alone.unwrap_err();
+        assert!(
+            err.starts_with(&format!(
+                "no supported audio files found; could not read '{}': ",
+                locked_alone.display()
+            )),
+            "{err}"
         );
     }
 

@@ -107,8 +107,8 @@ fn main() -> ExitCode {
         }
     };
     if !args.stdio_ipc {
-        for note in &found.skipped {
-            ui::write_warning(note);
+        for note in found.skip_notices() {
+            ui::write_warning(&note);
         }
     }
 

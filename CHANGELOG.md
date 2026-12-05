@@ -1,13 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.3 (2026-12-04)
 
-- Fixed crafted tags and file names reaching the terminal: escape sequences and control characters are now stripped before anything is printed, so `TERM=dumb` output stays escape-free.
-- Fixed SIGTERM, SIGHUP, an external SIGINT, or a panic in the decoder leaving the terminal in raw mode, the socket behind, or the process hung: each now stops playback cleanly and exits with the conventional code.
-- Fixed `--ipc <PATH>` and `plim ctl` deleting a regular file at the socket path: only stale sockets are removed. Every socket directory, including an `--ipc` path's parent, must now be private (`0700`, yours, not a symlink); plim refuses instead of loosening, chmod-ing, or silently falling back, and says so in one line when the default socket is off.
-- Fixed `--stdio-ipc` stopping after one oversized or non-UTF-8 line and ignoring stdin closing: it now replies with an error, keeps reading, and stops the player at end of input.
-- Added a one-line message naming the file and the reason when a track is skipped or ends early, rejected sample rates above 768 kHz before allocating, and stopped `--loop` from spinning when no track in the queue plays.
-- `Esc` and `?` in the cover window now behave as in the terminal; security reports now go through GitHub private vulnerability reporting; Rust 1.88 is the declared minimum.
+### Security
+
+- Tag text and file names are now sanitized before they are printed: terminal escape sequences and control characters are stripped, so a crafted tag can no longer retitle the window, clear the screen, or put escape bytes into `TERM=dumb` output.
+- Files whose header claims a sample rate above 768 kHz are rejected when opened, instead of making plim allocate gigabytes of resampler buffers.
+- `--ipc <PATH>` and `plim ctl` no longer delete a regular file sitting at the socket path: only stale sockets are removed, and `--ipc` refuses any existing file that is not a socket.
+- Every socket directory, including the parent of an `--ipc` path, must now be private: a real directory (not a symlink), owned by you, with mode `0700`. plim refuses a looser directory and prints a `chmod 700` hint instead of changing its permissions.
+
+### Behavior changes
+
+- The default control socket no longer falls back to `/tmp/plim-<uid>` when the runtime directory fails the private-directory check. plim prints one `control socket off` line and keeps playing (`--no-ipc` hides it); with `--ipc`, the error is still fatal.
+- SIGINT, SIGTERM, and SIGHUP now restore the terminal, remove the socket, and exit with 128 + the signal number (for example, 143 for SIGTERM). A panic in any thread does the same and exits with 101, instead of leaving a hung player that plays nothing.
+- A track that fails to open now prints `plim: skipping '<name>': <reason>`, and one that fails partway through prints `plim: '<name>' stopped early: <reason>`, instead of ending silently.
+- `--loop` over a queue where no track plays now stops instead of retrying forever.
+- Rust 1.88 is now the declared minimum version; older toolchains get a clear version error.
+- Security issues are now reported through GitHub private vulnerability reporting (see `SECURITY.md`).
+
+### Fixes
+
+- `--stdio-ipc` keeps serving after an oversized or non-UTF-8 line (it replies with an error and reads on), and stops the player when stdin closes.
+- `Esc` and `?` in the cover window now work as in the terminal: `Esc` closes the help before quitting, and `?` toggles it.
+- Fixed `Audio stream error` spam under WSL2, where older ALSA PulseAudio plugins return EIO in a tight retry loop: each distinct stream error is now printed once per stream, up to 8 messages.
 
 ## 0.2 (2026-12-03)
 
@@ -16,7 +31,6 @@
 - Added `,` and `.` track navigation mirroring `<` and `>`, plus synchronized `▶`/`⏸ Artist - Title [idx/total] (XX%)` titlebar updates.
 - Paused the underlying OS audio stream across `Ctrl+Z` suspend/resume and suppressed benign xrun/device-reroute warnings so backgrounding (`bg`) is silent.
 - Added zero-escape `TERM=dumb` support using `\r` + space padding, inline plain-text `?` help, and `(not displayed)` cover-art indicators on non-graphics terminals.
-- Fixed `Audio stream error` spam under WSL2, where older ALSA PulseAudio plugins return EIO in a tight retry loop: each distinct stream error is now printed once per stream, up to 8 messages.
 
 ## 0.1 (2026-12-03)
 

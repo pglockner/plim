@@ -25,7 +25,7 @@
 - Fixed `Audio stream error` spam under WSL2, where older ALSA PulseAudio plugins return EIO in a tight retry loop: each distinct stream error is now printed once per stream, up to 8 messages.
 - Directory scans no longer follow symlink loops: each real directory is scanned once, even when a link points back up the tree or a second link leads to the same folder.
 - A subdirectory that can't be read no longer aborts the whole scan (at startup or in `append`/`load`): plim prints `plim: skipping '<dir>': <reason>` and queues the rest.
-- When stdout is not a terminal (piped or redirected), the live `\r` progress line is no longer written several times a second; the track header lines still are.
+- When stdout is not a terminal (piped or redirected), the live `\r` progress line is no longer written several times a second; the track header lines still are, and the super-minimal view (`-Q`) prints one plain line per track as it starts.
 
 ## 0.2 (2026-12-03)
 

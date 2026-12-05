@@ -99,15 +99,20 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let tracks = match cli::resolve_inputs(&args.inputs) {
-        Ok(t) => t,
+    let found = match cli::resolve_inputs(&args.inputs) {
+        Ok(found) => found,
         Err(err) => {
             ui::write_warning(&format!("plim: {err}"));
             return ExitCode::FAILURE;
         }
     };
+    if !args.stdio_ipc {
+        for note in &found.skipped {
+            ui::write_warning(note);
+        }
+    }
 
-    let playlist = Playlist::new(tracks, args.shuffle, args.loop_playback);
+    let playlist = Playlist::new(found.tracks, args.shuffle, args.loop_playback);
     let cover_mode = args.cover_mode();
     let verbosity = args.output_verbosity();
 
@@ -538,6 +543,13 @@ impl Player {
 
                 // Process any incoming IPC control messages with low latency.
                 while let Ok(env) = self.ipc_rx.try_recv() {
+                    if !env.notes.is_empty() {
+                        // End the live status line first so each note gets a row of its own.
+                        self.screen.finish();
+                        for note in &env.notes {
+                            self.screen.warn(note);
+                        }
+                    }
                     if let Some(ipc_outcome) = handle_ipc_action(
                         env,
                         playlist,

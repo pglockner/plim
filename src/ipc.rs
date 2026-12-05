@@ -194,6 +194,8 @@ pub enum IpcAction {
 pub struct IpcEnvelope {
     pub action: IpcAction,
     pub reply: SyncSender<IpcResponse>,
+    /// Lines for the player to print, such as directories an `append` or `load` skipped.
+    pub notes: Vec<String>,
 }
 
 /// Live shared state read directly by IPC handlers for lock-free/low-latency `status` & `queue`.
@@ -322,7 +324,7 @@ fn is_url(raw: &str) -> bool {
 }
 
 /// Validate local-only paths received over IPC before resolving them.
-pub fn validate_local_paths(raw_paths: &[String]) -> Result<Vec<PathBuf>, String> {
+pub fn validate_local_paths(raw_paths: &[String]) -> Result<crate::cli::Resolved, String> {
     if raw_paths.is_empty() {
         return Err("paths list cannot be empty".to_string());
     }
@@ -398,22 +400,31 @@ fn dispatch_request(
         IpcRequest::Prev => send_action(action_tx, IpcAction::PrevTrack),
         IpcRequest::Jump { index } => send_action(action_tx, IpcAction::Jump(index)),
         IpcRequest::Append { paths } => match validate_local_paths(&paths) {
-            Ok(resolved) => send_action(action_tx, IpcAction::Append(resolved)),
+            Ok(found) => send_with_notes(action_tx, IpcAction::Append(found.tracks), found.skipped),
             Err(e) => IpcResponse::err(e),
         },
         IpcRequest::Load { paths } => match validate_local_paths(&paths) {
-            Ok(resolved) => send_action(action_tx, IpcAction::Load(resolved)),
+            Ok(found) => send_with_notes(action_tx, IpcAction::Load(found.tracks), found.skipped),
             Err(e) => IpcResponse::err(e),
         },
     }
 }
 
 fn send_action(action_tx: &Sender<IpcEnvelope>, action: IpcAction) -> IpcResponse {
+    send_with_notes(action_tx, action, Vec::new())
+}
+
+fn send_with_notes(
+    action_tx: &Sender<IpcEnvelope>,
+    action: IpcAction,
+    notes: Vec<String>,
+) -> IpcResponse {
     let (reply_tx, reply_rx) = mpsc::sync_channel::<IpcResponse>(1);
     if action_tx
         .send(IpcEnvelope {
             action,
             reply: reply_tx,
+            notes,
         })
         .is_err()
     {
@@ -493,6 +504,7 @@ fn serve_json_lines<R: BufRead, W: Write>(
     let _ = action_tx.send(IpcEnvelope {
         action: IpcAction::Stop,
         reply: reply_tx,
+        notes: Vec::new(),
     });
 }
 

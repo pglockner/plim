@@ -1,4 +1,4 @@
-use std::io::{self, Cursor, IsTerminal, Write};
+use std::io::{self, Cursor, Write};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -7,18 +7,33 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use image::ImageFormat;
 use image::imageops::FilterType;
 
+use crate::cli::GraphicsMode;
 use crate::cover::CoverArt;
 
-/// Kitty graphics query (`a=q` on a 1x1 RGB pixel) followed by Primary Device Attributes (DA1).
+/// Save the cursor (DECSC), then a Kitty graphics query (`a=q` on a 1x1 RGB pixel) followed by
+/// Primary Device Attributes (DA1).
 ///
 /// Sending DA1 second lets the probe stop as soon as the DA1 reply arrives — every terminal
 /// handles input in order, so any Kitty `OK` reply has already arrived before DA1 and no trailing
 /// probe bytes remain in stdin.
 #[cfg(unix)]
-const PROBE_SEQ: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+const PROBE_SEQ: &[u8] = b"\x1b7\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
 
+/// Restore the cursor saved by `PROBE_SEQ` (DECRC) and erase to the end of the line. Terminals
+/// that don't parse the query (Terminal.app, for one) print its text; this wipes it.
 #[cfg(unix)]
-const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+const PROBE_WIPE: &[u8] = b"\x1b8\x1b[K";
+
+/// Probing is opt-in, so the user has accepted a short delay. A longer wait also catches replies
+/// over slow links (ssh) that would otherwise arrive after the input thread starts and be read
+/// as keys.
+#[cfg(unix)]
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// In a narrower terminal, printed query text could wrap and scroll the screen, and restoring the
+/// cursor would no longer wipe it.
+#[cfg(unix)]
+const PROBE_MIN_COLUMNS: u16 = 40;
 
 #[cfg(unix)]
 const PROBE_MAX_BYTES: usize = 1024;
@@ -31,12 +46,50 @@ pub enum TerminalGraphics {
     None,
 }
 
-/// Detect inline graphics support from environment variables only (no terminal I/O).
-pub fn detect_protocol_from_env() -> TerminalGraphics {
-    if !io::stdout().is_terminal() {
+/// Choose the inline image protocol for this run.
+///
+/// Stdout that is not an ANSI terminal (piped, or `TERM=dumb`) gets `None` whatever the mode, so
+/// no image or query escape is ever written there. `auto` recognizes terminals from environment
+/// variables; `probe` also asks the terminal when the environment names none, but only when
+/// `may_probe` (plim is the foreground job) and before any thread reads stdin. An explicit
+/// protocol skips detection.
+pub fn choose_protocol(mode: GraphicsMode, may_probe: bool) -> TerminalGraphics {
+    resolve(
+        mode,
+        crate::ui::stdout_supports_ansi(),
+        detect_from_current_env,
+        || {
+            if may_probe {
+                probe_terminal()
+            } else {
+                TerminalGraphics::None
+            }
+        },
+    )
+}
+
+fn resolve(
+    mode: GraphicsMode,
+    ansi_stdout: bool,
+    from_env: impl FnOnce() -> TerminalGraphics,
+    probe: impl FnOnce() -> TerminalGraphics,
+) -> TerminalGraphics {
+    if !ansi_stdout {
         return TerminalGraphics::None;
     }
+    match mode {
+        GraphicsMode::Kitty => TerminalGraphics::Kitty,
+        GraphicsMode::Iterm2 => TerminalGraphics::ITerm2,
+        GraphicsMode::Sixel => TerminalGraphics::Sixel,
+        GraphicsMode::Auto => from_env(),
+        GraphicsMode::Probe => match from_env() {
+            TerminalGraphics::None => probe(),
+            known => known,
+        },
+    }
+}
 
+fn detect_from_current_env() -> TerminalGraphics {
     let term = std::env::var("TERM")
         .unwrap_or_default()
         .to_ascii_lowercase();
@@ -60,30 +113,6 @@ pub fn detect_protocol_from_env() -> TerminalGraphics {
     )
 }
 
-/// Detect whether the current terminal supports Kitty, iTerm2, or Sixel inline graphics.
-///
-/// Checks known environment variables first; if none match and the process is attached to a
-/// foreground raw-mode TTY, falls back to an active Kitty graphics + DA1 capability probe.
-/// Must be called before any input-reading thread starts consuming stdin.
-pub fn detect_protocol() -> TerminalGraphics {
-    if !io::stdout().is_terminal() {
-        return TerminalGraphics::None;
-    }
-    if std::env::var("TERM")
-        .map(|t| t.eq_ignore_ascii_case("dumb"))
-        .unwrap_or(false)
-    {
-        return TerminalGraphics::None;
-    }
-
-    let from_env = detect_protocol_from_env();
-    if from_env != TerminalGraphics::None {
-        return from_env;
-    }
-
-    probe_terminal()
-}
-
 fn detect_from_env(
     term: &str,
     term_program: &str,
@@ -91,10 +120,6 @@ fn detect_from_env(
     has_kitty_window_id: bool,
     konsole_version: Option<u32>,
 ) -> TerminalGraphics {
-    if term == "dumb" {
-        return TerminalGraphics::None;
-    }
-
     // Kitty Graphics Protocol (Kitty, Ghostty, Rex, Konsole >= 22.04)
     if has_kitty_window_id
         || term.contains("kitty")
@@ -134,9 +159,10 @@ fn detect_from_env(
 
 #[cfg(unix)]
 fn probe_terminal() -> TerminalGraphics {
-    if !io::stdin().is_terminal()
-        || !crate::ui::is_foreground_tty()
+    // `is_foreground_tty` also requires stdin to be a terminal.
+    if !crate::ui::is_foreground_tty()
         || !crossterm::terminal::is_raw_mode_enabled().unwrap_or(false)
+        || !crossterm::terminal::size().is_ok_and(|(cols, _)| cols >= PROBE_MIN_COLUMNS)
     {
         return TerminalGraphics::None;
     }
@@ -147,7 +173,18 @@ fn probe_terminal() -> TerminalGraphics {
             return TerminalGraphics::None;
         }
     }
+    let reply = read_probe_reply();
+    {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(PROBE_WIPE);
+        let _ = out.flush();
+    }
+    parse_probe_response(&reply)
+}
 
+/// Read the terminal's reply until the DA1 answer, `PROBE_MAX_BYTES`, or `PROBE_TIMEOUT`.
+#[cfg(unix)]
+fn read_probe_reply() -> Vec<u8> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut buf = Vec::with_capacity(64);
     let mut chunk = [0u8; 256];
@@ -193,8 +230,7 @@ fn probe_terminal() -> TerminalGraphics {
             break;
         }
     }
-
-    parse_probe_response(&buf)
+    buf
 }
 
 #[cfg(not(unix))]
@@ -506,11 +542,38 @@ mod tests {
     }
 
     #[test]
+    fn dumb_output_beats_every_mode_and_only_probe_mode_probes() {
+        use GraphicsMode::*;
+        use TerminalGraphics as G;
+        use std::cell::Cell;
+
+        let probed = Cell::new(false);
+        let probe = || {
+            probed.set(true);
+            G::Kitty
+        };
+        let all = [Auto, Probe, Kitty, Iterm2, Sixel];
+
+        // TERM=dumb or piped stdout: no protocol, even an explicit one, and no probe.
+        for mode in all {
+            assert_eq!(resolve(mode, false, || G::Kitty, probe), G::None);
+        }
+        assert!(!probed.get());
+
+        // An explicit protocol overrides the environment.
+        assert_eq!(resolve(Sixel, true, || G::Kitty, probe), G::Sixel);
+        assert_eq!(resolve(Iterm2, true, || G::None, probe), G::ITerm2);
+        // auto never probes; probe skips the probe when the environment names the terminal.
+        assert_eq!(resolve(Auto, true, || G::None, probe), G::None);
+        assert_eq!(resolve(Probe, true, || G::ITerm2, probe), G::ITerm2);
+        assert!(!probed.get());
+
+        assert_eq!(resolve(Probe, true, || G::None, probe), G::Kitty);
+        assert!(probed.get());
+    }
+
+    #[test]
     fn env_detection_handles_known_and_unknown_terminals() {
-        assert_eq!(
-            detect_from_env("dumb", "ghostty", "", true, Some(240000)),
-            TerminalGraphics::None
-        );
         assert_eq!(
             detect_from_env("xterm-256color", "rex", "", false, None),
             TerminalGraphics::Kitty

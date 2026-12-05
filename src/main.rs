@@ -20,7 +20,7 @@ use cpal::traits::StreamTrait;
 use rtrb::Producer;
 
 use crate::audio::{AudioOutput, AudioResampler, PlaybackState, remap_channels};
-use crate::cli::{Args, CoverMode, OutputVerbosity, Playlist, TopCommand};
+use crate::cli::{Args, CoverMode, GraphicsMode, OutputVerbosity, Playlist, TopCommand};
 #[cfg(not(feature = "cover-window"))]
 use crate::cover::CoverArt;
 use crate::cover::terminal::TerminalGraphics;
@@ -60,6 +60,7 @@ struct PlayerOptions {
     initial_volume: u16,
     initial_start: Option<f64>,
     cover_mode: CoverMode,
+    graphics: Option<GraphicsMode>,
     verbosity: OutputVerbosity,
     ipc_socket: Option<PathBuf>,
     no_ipc: bool,
@@ -122,6 +123,7 @@ fn main() -> ExitCode {
         initial_volume: args.volume,
         initial_start: args.start,
         cover_mode,
+        graphics: args.graphics_mode(),
         verbosity,
         ipc_socket: args.ipc,
         no_ipc: args.no_ipc,
@@ -246,17 +248,13 @@ fn run_player(
         .unwrap_or(false);
     let fg_input_enabled = Arc::new(AtomicBool::new(initial_fg));
 
-    // Detect terminal graphics once before the input thread starts reading stdin, so any active
-    // capability probe (Kitty graphics query + DA1) cannot race keyboard input.
-    let terminal_graphics = if opts.cover_mode == CoverMode::Terminal {
-        if initial_fg {
-            cover::terminal::detect_protocol()
-        } else {
-            cover::terminal::detect_protocol_from_env()
-        }
-    } else {
-        TerminalGraphics::None
-    };
+    // Choose the inline image protocol once, before the input thread starts reading stdin, so a
+    // `--graphics probe` query (Kitty graphics + DA1) cannot race keyboard input. This also runs
+    // in the minimal and single-line views, which draw no art at start: `v` can switch to the
+    // normal view later, when stdin already belongs to the input thread.
+    let terminal_graphics = opts.graphics.map_or(TerminalGraphics::None, |mode| {
+        cover::terminal::choose_protocol(mode, initial_fg)
+    });
 
     let input_thread = if !opts.stdio_ipc && io::stdin().is_terminal() {
         let stop_flag = Arc::clone(&stop_input);

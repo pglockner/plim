@@ -107,7 +107,7 @@ By default (`--graphics auto`), plim recognizes these terminals from their envir
 - **iTerm2 images:** iTerm2, WezTerm, mintty, Tabby, and Rio
 - **Sixel:** foot, mlterm, yaft, Contour, Black Box, and any `TERM` containing `sixel`
 
-Elsewhere, including over `ssh` (which doesn't pass those variables on), name the protocol with `--graphics kitty`, `iterm2`, or `sixel`. Or use `--graphics probe` to let plim ask the terminal: this adds up to half a second at startup and can briefly show stray text in a terminal that doesn't understand the query. macOS Terminal.app can't show inline images; use `--cover=window` there.
+Elsewhere, including over `ssh` (which doesn't pass those variables on), name the protocol with `--graphics kitty`, `iterm2`, or `sixel`. Or, on macOS and Linux, use `--graphics probe` to let plim ask the terminal: this adds up to half a second at startup and can briefly show stray text in a terminal that doesn't understand the query. macOS Terminal.app can't show inline images; use `--cover=window` there.
 
 ## Keyboard Controls
 

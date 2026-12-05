@@ -21,7 +21,7 @@
 
 ### Added
 
-- `--graphics <auto|probe|kitty|iterm2|sixel>` chooses the image protocol for inline cover art. `auto` (the default) recognizes terminals from their environment variables, `probe` also asks an unrecognized terminal (up to half a second at startup), and `kitty`, `iterm2`, or `sixel` name the protocol, for example over `ssh`. `TERM=dumb` and piped output still get no images.
+- `--graphics <auto|probe|kitty|iterm2|sixel>` chooses the image protocol for inline cover art. `auto` (the default) recognizes terminals from their environment variables, `probe` also asks an unrecognized terminal (macOS and Linux; up to half a second at startup), and `kitty`, `iterm2`, or `sixel` name the protocol, for example over `ssh`. `TERM=dumb` and piped output still get no images.
 - Rex is recognized and shows inline cover art (Kitty graphics).
 
 ### Fixes

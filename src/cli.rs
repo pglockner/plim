@@ -41,7 +41,8 @@ impl CoverMode {
 pub enum GraphicsMode {
     /// Known terminals, recognized from environment variables.
     Auto,
-    /// Like auto, then ask an unrecognized terminal (short delay; may print stray text).
+    /// Like auto, then ask an unrecognized terminal (macOS and Linux; short delay; may print
+    /// stray text).
     Probe,
     /// Kitty graphics protocol.
     Kitty,

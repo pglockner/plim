@@ -2,6 +2,7 @@ mod audio;
 mod cli;
 mod cover;
 mod decoder;
+mod info;
 mod ipc;
 mod ui;
 mod view;
@@ -15,7 +16,8 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use clap::Parser;
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
 use cpal::traits::StreamTrait;
 use rtrb::Producer;
 
@@ -87,6 +89,15 @@ fn main() -> ExitCode {
     ui::install_panic_hook();
     let args = Args::parse();
 
+    if args.info && args.command.is_some() {
+        Args::command()
+            .error(
+                ErrorKind::ArgumentConflict,
+                "--info cannot be used with 'ctl'",
+            )
+            .exit();
+    }
+
     if let Some(TopCommand::Ctl(ctl)) = &args.command {
         return match ipc::run_ctl(ctl) {
             Ok(()) => ExitCode::SUCCESS,
@@ -100,6 +111,19 @@ fn main() -> ExitCode {
     if args.inputs.is_empty() {
         eprintln!("plim: missing <INPUT> (run 'plim --help' for usage)");
         return ExitCode::FAILURE;
+    }
+
+    if args.info {
+        let term = view::Term::detect();
+        return match info::run(
+            &args.inputs,
+            &mut io::stdout().lock(),
+            &mut io::stderr(),
+            term,
+        ) {
+            Ok(true) => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
+        };
     }
 
     let found = match cli::resolve_inputs(&args.inputs) {

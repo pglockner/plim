@@ -72,6 +72,7 @@ plim --cover=window album_dir/
 plim -q album_dir/                # minimal output
 plim -Q album_dir/                # single-line output
 plim track.flac &                 # background playback (`fg` to re-attach)
+plim --info album_dir/            # print each file's tags and format, then exit
 ```
 
 Directories are scanned recursively and played in natural order (`2 - Track.flac` before `10 - Track.flac`).
@@ -98,6 +99,9 @@ Directories are scanned recursively and played in natural order (`2 - Track.flac
 | `--ipc <PATH>` | Bind an explicit local Unix socket path for JSON IPC |
 | `--no-ipc` | Disable the default per-PID local IPC socket |
 | `--stdio-ipc` | Read JSON-lines commands on stdin and write JSON responses on stdout |
+| `--info` | Print each file's title line, cover, codec, duration, and tags as plain text, then exit without playing |
+
+`--info` touches no audio device, keyboard, window title, or socket and draws no cover art; files are separated by a blank line, with no escape codes when stdout is not a terminal. A file that can't be read gets one `plim:` line on stderr naming it, the others are still printed, and plim exits with status 1. Playback flags are rejected alongside it.
 
 ### Inline Cover Art
 

@@ -183,50 +183,10 @@ impl View for NormalView {
                 "'{}' ({} {}x{}){suffix}",
                 c.label, c.format_name, c.width, c.height
             );
-            lines.push(
-                Line::new(term)
-                    .paint(CYAN, "●")
-                    .text(" ")
-                    .paint(BOLD, "Image")
-                    .text("  ")
-                    .paint(DIM, &detail)
-                    .end(),
-            );
+            lines.push(detail_line("Image", &detail, term));
         }
-
-        let audio_detail = match info.bitrate_kbps {
-            Some(kbps) => format!(
-                "({} {}ch {} Hz {} kbps)",
-                info.codec_name, info.channels, info.sample_rate, kbps
-            ),
-            None => format!(
-                "({} {}ch {} Hz)",
-                info.codec_name, info.channels, info.sample_rate
-            ),
-        };
-        lines.push(
-            Line::new(term)
-                .paint(CYAN, "●")
-                .text(" ")
-                .paint(BOLD, "Audio")
-                .text("  ")
-                .paint(DIM, &audio_detail)
-                .end(),
-        );
-
-        if !info.tags.is_empty() {
-            lines.push(Line::new(term).paint(BOLD, "File tags:").end());
-            for (key, val) in info.tags.entries() {
-                lines.push(
-                    Line::new(term)
-                        .text("  ")
-                        .paint(CYAN, &format!("{key}:"))
-                        .text(" ")
-                        .text(val)
-                        .end(),
-                );
-            }
-        }
+        lines.push(audio_line(info, term));
+        lines.extend(tag_lines(info, term));
 
         let ao = track.ao;
         let ao_detail = format!(
@@ -313,6 +273,70 @@ impl View for SingleLineView {
 
 fn end_lines(lines: Vec<String>) -> String {
     lines.into_iter().map(|line| line + "\r\n").collect()
+}
+
+/// What `plim --info` prints for a file: the normal view's header without the audio output
+/// line, plus the duration when the container states it. Lines end in `\n` (no raw mode), and
+/// the cover is only described, from its header: `'Cover (front)' (png 8x8)`.
+pub fn info(path: &Path, info: &TrackInfo, term: Term) -> String {
+    let mut lines = vec![title_line(path, info, 0, 1, term)];
+    if let Some(c) = &info.embedded_cover {
+        let detail = match crate::cover::embedded_dimensions(c) {
+            Some((w, h)) => format!("'{}' ({} {w}x{h})", c.label, c.format_hint),
+            None => format!("'{}' ({})", c.label, c.format_hint),
+        };
+        lines.push(detail_line("Image", &detail, term));
+    }
+    lines.push(audio_line(info, term));
+    if let Some(secs) = info.duration_secs {
+        lines.push(detail_line("Duration", &format_time(secs), term));
+    }
+    lines.extend(tag_lines(info, term));
+    lines.into_iter().map(|line| line + "\n").collect()
+}
+
+/// `● Audio  (mp3 2ch 48000 Hz 320 kbps)`.
+fn audio_line(info: &TrackInfo, term: Term) -> String {
+    let detail = match info.bitrate_kbps {
+        Some(kbps) => format!(
+            "({} {}ch {} Hz {} kbps)",
+            info.codec_name, info.channels, info.sample_rate, kbps
+        ),
+        None => format!(
+            "({} {}ch {} Hz)",
+            info.codec_name, info.channels, info.sample_rate
+        ),
+    };
+    detail_line("Audio", &detail, term)
+}
+
+/// `● Name  detail`, as in the `Image` and `Audio` lines.
+fn detail_line(name: &str, detail: &str, term: Term) -> String {
+    Line::new(term)
+        .paint(CYAN, "●")
+        .text(" ")
+        .paint(BOLD, name)
+        .text("  ")
+        .paint(DIM, detail)
+        .end()
+}
+
+/// `File tags:` and one indented `Key: value` line per tag, or nothing for an untagged file.
+fn tag_lines(info: &TrackInfo, term: Term) -> Vec<String> {
+    if info.tags.is_empty() {
+        return Vec::new();
+    }
+    let tags = info.tags.entries().into_iter().map(|(key, val)| {
+        Line::new(term)
+            .text("  ")
+            .paint(CYAN, &format!("{key}:"))
+            .text(" ")
+            .text(val)
+            .end()
+    });
+    std::iter::once(Line::new(term).paint(BOLD, "File tags:").end())
+        .chain(tags)
+        .collect()
 }
 
 /// The header title line: `♪  Artist - Title (1/18)`.

@@ -550,6 +550,22 @@ mod tests {
     }
 
     #[test]
+    fn info_shows_id3_tags_in_wav() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("plim_test_{}_info.wav", std::process::id()));
+        let id3 = id3_tag(&[(b"TIT2", "Wave Song"), (b"TPE1", "Wave Band")]);
+        write_test_wav(&tmp_path, 44_100, 44_100, &id3);
+
+        let decoder = TrackDecoder::open(&tmp_path).expect("open tagged wav");
+        let _ = std::fs::remove_file(&tmp_path);
+        let out = crate::view::info(&tmp_path, &decoder.info, crate::view::Term::Dumb);
+        assert!(out.starts_with("♪  Wave Band - Wave Song\n● Audio  (pcm 2ch 44100 Hz "));
+        assert!(out.ends_with(
+            "● Duration  00:00:01\nFile tags:\n  Artist: Wave Band\n  Title: Wave Song\n"
+        ));
+    }
+
+    #[test]
     fn absurd_sample_rate_is_rejected_before_allocating() {
         let tmp_path =
             std::env::temp_dir().join(format!("plim_test_{}_rate.wav", std::process::id()));

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `--info` prints each input's title line, embedded cover (kind and size, never drawn), codec, duration, and tags as plain text, then exits. It plays nothing and never touches the audio device, terminal mode, window title, or control socket. A file that can't be read gets one line on stderr while the others are still printed, and the exit status is 1. Playback flags are rejected alongside it.
+
 ## 0.4 (2026-12-05)
 
 ### Added

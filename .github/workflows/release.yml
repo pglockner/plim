@@ -138,7 +138,9 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         working-directory: dist
-        run: sha256sum plim-* > SHA256SUMS.txt
+        # Explicit bash runs with pipefail, so a sha256sum failure still fails the step.
+        shell: bash
+        run: sha256sum plim-* | tee SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
         env:

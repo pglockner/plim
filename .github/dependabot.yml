@@ -1,0 +1,12 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    ignore:
+      # The 1.88 pin is plim's minimum supported Rust version, chosen by hand.
+      - dependency-name: dtolnay/rust-toolchain

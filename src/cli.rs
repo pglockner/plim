@@ -229,6 +229,13 @@ pub struct Args {
     /// Accept newline-delimited JSON control commands on stdin and emit JSON responses on stdout
     #[arg(long)]
     pub stdio_ipc: bool,
+
+    /// Print each file's title, tags, format and duration, then exit without playing
+    #[arg(long, conflicts_with_all = [
+        "shuffle", "loop_playback", "volume", "start", "cover", "no_cover", "graphics",
+        "ipc", "no_ipc", "stdio_ipc",
+    ])]
+    pub info: bool,
 }
 
 impl Args {
@@ -720,6 +727,36 @@ mod tests {
         assert_eq!(args.volume, 125);
         assert_eq!(args.start, Some(90.0));
         assert_eq!(args.inputs, vec!["a.flac", "b.ogg"]);
+    }
+
+    #[test]
+    fn info_rejects_playback_flags_but_not_their_defaults() {
+        for ok in [
+            &["plim", "--info", "a.mp3"][..],
+            &["plim", "--info", "-q", "--", "-a.mp3"],
+            &["plim", "-Q", "--info", "a.mp3"],
+        ] {
+            assert!(Args::try_parse_from(ok).unwrap().info, "{ok:?}");
+        }
+        for flag in [
+            "--shuffle",
+            "--loop",
+            "--volume=50",
+            "--start=5",
+            "--cover=none",
+            "--no-cover",
+            "--graphics=kitty",
+            "--ipc=/tmp/x.sock",
+            "--no-ipc",
+            "--stdio-ipc",
+        ] {
+            let err = Args::try_parse_from(["plim", "--info", flag, "a.mp3"]).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{flag}"
+            );
+        }
     }
 
     #[test]

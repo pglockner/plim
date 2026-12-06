@@ -44,6 +44,15 @@ pub fn load_cover_art(track_path: &Path, embedded: Option<&EmbeddedCover>) -> Op
     find_directory_cover(track_path)
 }
 
+/// An embedded cover's width and height, read from its header without decoding the image.
+pub fn embedded_dimensions(embedded: &EmbeddedCover) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(&embedded.data))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 fn decode_cover_bytes(data: &[u8], label: String, format_hint: Option<&str>) -> Option<CoverArt> {
     let guessed_fmt = image::guess_format(data).ok();
     let image = image::load_from_memory(data).ok()?;

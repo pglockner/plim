@@ -27,6 +27,18 @@ Play local audio like `mpv` — with no FFmpeg, no TUI, and no background daemon
 - **Real terminal ergonomics:** `mpv`-style keybindings, dismissable `?` inline help without interrupting playback, dynamic `▶ Artist - Title (XX%)` titlebar, and native Unix background playback (`&` and `Ctrl+Z` → `bg`/`fg`).
 - **Scriptable & agent-friendly control API:** Built-in local JSON IPC (`plim ctl`) and `--stdio-ipc` let shell scripts, status bars, wrappers, and AI agent sessions inspect playback, control volume/seeking, and mutate queues—strictly local-only, remote-host aware, and still with no background daemon.
 
+## Why not FFmpeg?
+
+plim decodes with [Symphonia](https://github.com/pdeljanov/Symphonia), which is compiled into the binary. FFmpeg would be a large C library to install or ship alongside it.
+
+- **Nothing to install:** One small file per platform. FFmpeg would mean either a system install (Homebrew, apt, DLLs on Windows) or tens of megabytes of bundled libraries kept in step with each other.
+- **Plain Rust builds:** Building plim needs only `cargo` (plus ALSA headers on Linux). FFmpeg bindings need FFmpeg's headers, `pkg-config` and usually `clang` on every build machine.
+- **Licensing that fits MIT:** Symphonia's MPL-2.0 applies file by file, so plim stays MIT. FFmpeg is LGPL (GPL in builds with some codecs), and linking it statically brings relinking obligations or makes the whole binary GPL.
+- **Memory-safe parsing:** A player reads whatever file it is given. Symphonia is 100% safe Rust, so a malformed file gives an error rather than memory corruption, while FFmpeg's C demuxers and decoders have a long record of memory-safety CVEs.
+- **Fast startup:** Only the codecs plim uses are built in, so `--info` answers quickly enough for an fzf preview pane.
+
+The trade-off is coverage: plim plays the formats under [Supported Formats](#supported-formats), not everything FFmpeg opens. AAC, for example, is the AAC-LC profile only (no HE-AAC).
+
 ## Installation
 
 ### Prebuilt binaries

@@ -1,10 +1,15 @@
 # Changelog
 
-## 0.5 (2026-12-06)
+## 0.5 (2026-12-06 – 2026-12-11)
 
 ### Added
 
 - `--info` prints each input's title line, embedded cover (kind and size, never drawn), codec, duration, and tags as plain text, then exits. It plays nothing and never touches the audio device, terminal mode, window title, or control socket. A file that can't be read gets one line on stderr while the others are still printed, and the exit status is 1. Playback flags are rejected alongside it.
+- `cargo install plim` installs plim from crates.io.
+
+### Fixes
+
+- The prebuilt Linux binaries run on Ubuntu 22.04, Debian 12, and other systems with glibc 2.35 or newer. They needed glibc 2.39 before.
 
 ## 0.4 (2026-12-05)
 

@@ -547,6 +547,16 @@ mod tests {
 
         let line = crate::view::title_line(&tmp_path, &decoder.info, 0, 1, crate::view::Term::Dumb);
         assert_eq!(line, "♪  Band - Song");
+
+        // `--info` adds its own styles on a color terminal, and nothing from the tags.
+        let info = |term| crate::view::info(&tmp_path, &decoder.info, term);
+        let styled = info(crate::view::Term::Color);
+        assert!(styled.contains("\x1b[1;3mSong\x1b[0m"), "{styled:?}");
+        for out in [styled, info(crate::view::Term::Mono)] {
+            for injected in ["pwned", "\x1b]", "\x1b[2J", "\x1b[31m", "\x07", "\u{9b}"] {
+                assert!(!out.contains(injected), "{injected:?} in {out:?}");
+            }
+        }
     }
 
     #[test]

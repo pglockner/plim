@@ -9,6 +9,8 @@ repository = "https://github.com/pglockner/plim"
 readme = "README.md"
 keywords = ["audio", "player", "cli", "music", "mpv"]
 categories = ["command-line-utilities", "multimedia::audio"]
+# What crates.io gets; Cargo adds Cargo.toml and Cargo.lock. The tests in src need no other files.
+include = ["/src/**/*.rs", "/CHANGELOG.md", "/LICENSE", "/README.md"]
 
 [features]
 default = ["cover-window"]

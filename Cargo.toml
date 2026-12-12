@@ -1,6 +1,6 @@
 [package]
 name = "plim"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Play Local Inline Music — a minimal, single-purpose command-line audio player"
@@ -9,6 +9,8 @@ repository = "https://github.com/pglockner/plim"
 readme = "README.md"
 keywords = ["audio", "player", "cli", "music", "mpv"]
 categories = ["command-line-utilities", "multimedia::audio"]
+# What crates.io gets; Cargo adds Cargo.toml and Cargo.lock. The tests in src need no other files.
+include = ["/src/**/*.rs", "/CHANGELOG.md", "/LICENSE", "/README.md"]
 
 [features]
 default = ["cover-window"]

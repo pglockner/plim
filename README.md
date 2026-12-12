@@ -41,17 +41,33 @@ The trade-off is coverage: plim plays the formats under [Supported Formats](#sup
 
 ## Installation
 
+### Homebrew (macOS)
+
+```bash
+brew install pglockner/tap/plim
+```
+
 ### Prebuilt binaries
 
 Download a release archive for macOS (Apple Silicon / Intel), Linux (`x86_64` / `aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/pglockner/plim/releases).
 
-### Prerequisites (building from source)
+The Linux binaries run on Ubuntu 22.04, Debian 12, and newer (glibc 2.35 or later), with the ALSA library installed (`libasound2`, or `libasound2t64` on newer releases).
 
-- **macOS:** None (uses CoreAudio).
-- **Linux:** ALSA development headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora). Routes transparently through PipeWire/PulseAudio at runtime.
-- **Windows:** None (uses WASAPI).
+### Cargo
+
+```bash
+cargo install plim
+```
+
+This compiles plim with the current stable Rust (1.88 or newer if you add `--locked`) and:
+
+- **macOS:** Nothing else (uses CoreAudio).
+- **Linux:** A C linker, `pkg-config`, and the ALSA headers: `sudo apt install build-essential pkg-config libasound2-dev` on Debian/Ubuntu, `sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel` on Fedora. Routes transparently through PipeWire/PulseAudio at runtime.
+- **Windows:** Nothing else (uses WASAPI).
 
 ### Build from source
+
+This needs the same tools as `cargo install plim`.
 
 ```bash
 git clone https://github.com/pglockner/plim.git

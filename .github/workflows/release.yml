@@ -53,6 +53,13 @@ jobs:
       - name: Test (no default features)
         run: cargo test --locked --no-default-features
 
+      # Without --locked, as users run it: cargo ignores Cargo.lock and takes the newest dependencies.
+      - name: Install as `cargo install plim` does
+        shell: bash
+        run: |
+          cargo install --path . --root "$RUNNER_TEMP/plim"
+          "$RUNNER_TEMP/plim/bin/plim" --version
+
   build:
     needs: [version, test]
     strategy:
@@ -67,22 +74,27 @@ jobs:
             archive: tar.gz
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
+            container: ubuntu:22.04
             archive: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            container: ubuntu:22.04
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
     runs-on: ${{ matrix.os }}
+    # Linux builds in an older system, so the binaries run on it and anything newer.
+    # Without a container (macOS, Windows), the job runs on the runner itself.
+    container: ${{ matrix.container }}
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Linux audio headers
+      - name: Install Linux build tools and audio headers
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libasound2-dev pkg-config
+          apt-get update -qq
+          apt-get install -y -qq ca-certificates curl gcc git libasound2-dev pkg-config
+
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -90,7 +102,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.target }}${{ matrix.container }}
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -123,8 +135,51 @@ jobs:
           name: plim-${{ matrix.target }}
           path: plim-*.${{ matrix.archive }}
 
-  publish:
+  # The packaged Linux binaries must start on the oldest systems the README names.
+  linux-check:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: plim-${{ matrix.target }}
+
+      - name: Unpack
+        run: tar -xzf plim-*.tar.gz --strip-components=1
+
+      - name: Needs glibc 2.35 or older
+        shell: bash
+        run: |
+          set -euo pipefail
+          newest=$(objdump -p plim | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)
+          echo "newest glibc version needed: $newest"
+          if [ "$(printf '%s\n' "$newest" GLIBC_2.35 | sort -V | tail -n 1)" != GLIBC_2.35 ]; then
+            echo "::error::plim needs $newest, newer than GLIBC_2.35"
+            exit 1
+          fi
+
+      - name: Runs on Ubuntu 22.04 and Debian 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          for image in ubuntu:22.04 debian:12; do
+            echo "== $image"
+            docker run --rm -v "$PWD/plim:/plim:ro" "$image" sh -ec '
+              apt-get update -qq
+              apt-get install -y -qq libasound2 >/dev/null
+              /plim --version'
+          done
+
+  publish:
+    needs: [build, linux-check]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

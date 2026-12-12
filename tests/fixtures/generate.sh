@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates the tiny silent audio fixtures used by the `--info` tests (src/info.rs).
+# Regenerates the tiny silent audio fixtures used by the `--info` tests (tests/info.rs).
 # Needs ffmpeg and metaflac. Every file is one second of digital silence.
 set -euo pipefail
 cd "$(dirname "$0")"

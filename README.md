@@ -59,7 +59,7 @@ The Linux binaries run on Ubuntu 22.04, Debian 12, and newer (glibc 2.35 or late
 cargo install plim
 ```
 
-This compiles plim, with Rust 1.88 or newer and:
+This compiles plim with the current stable Rust (1.88 or newer if you add `--locked`) and:
 
 - **macOS:** Nothing else (uses CoreAudio).
 - **Linux:** A C linker, `pkg-config`, and the ALSA headers: `sudo apt install build-essential pkg-config libasound2-dev` on Debian/Ubuntu, `sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel` on Fedora. Routes transparently through PipeWire/PulseAudio at runtime.

@@ -41,7 +41,7 @@ The trade-off is coverage: plim plays the formats under [Supported Formats](#sup
 
 ## Installation
 
-### Homebrew (macOS)
+### Homebrew (macOS and Linux)
 
 ```bash
 brew install pglockner/tap/plim

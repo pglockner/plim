@@ -53,6 +53,13 @@ jobs:
       - name: Test (no default features)
         run: cargo test --locked --no-default-features
 
+      # Without --locked, as users run it: cargo ignores Cargo.lock and takes the newest dependencies.
+      - name: Install as `cargo install plim` does
+        shell: bash
+        run: |
+          cargo install --path . --root "$RUNNER_TEMP/plim"
+          "$RUNNER_TEMP/plim/bin/plim" --version
+
   build:
     needs: [version, test]
     strategy:

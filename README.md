@@ -11,7 +11,7 @@ Play local audio like `mpv` — with no FFmpeg, no TUI, and no background daemon
 
 <br/>
 
-<img src="assets/demo.svg" alt="plim inline terminal playback demo" width="760"/>
+<a href="https://jukenzie.com/plim/"><img src="assets/video.png" alt="Watch a 29-second video with sound: plim plays a song in the terminal, opens its key help and switches to its smaller views" width="760"/></a>
 
 </div>
 

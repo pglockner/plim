@@ -65,7 +65,9 @@ pub fn run_event_loop(
 ) -> Result<(), String> {
     let mut app = CoverWindowApp {
         cmd_tx,
+        can_hide: can_hide(&event_loop),
         window: None,
+        hidden: false,
         context: None,
         surface: None,
         current_cover: None,
@@ -78,9 +80,72 @@ pub fn run_event_loop(
         .map_err(|e| format!("cover window event loop error: {e}"))
 }
 
+/// Wayland has no way to hide a window (winit's `set_visible` does nothing there), so the window
+/// is closed instead. The same Linux binary also runs on X11, so this is checked at run time.
+/// The `cfg` names the systems where winit has a Wayland backend.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "redox",
+        target_os = "emscripten"
+    ))
+))]
+fn can_hide(event_loop: &EventLoop<CoverWindowEvent>) -> bool {
+    use winit::platform::wayland::EventLoopExtWayland;
+    !event_loop.is_wayland()
+}
+
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "redox",
+        target_os = "emscripten"
+    ))
+)))]
+fn can_hide(_event_loop: &EventLoop<CoverWindowEvent>) -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Closed,
+    Hidden,
+    Visible,
+}
+
+/// What a new track does to the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Open,
+    Show,
+    Redraw,
+    Hide,
+    Close,
+    Nothing,
+}
+
+fn next_step(shown: Shown, has_art: bool, can_hide: bool) -> Step {
+    match (shown, has_art) {
+        (Shown::Closed, true) => Step::Open,
+        (Shown::Hidden, true) => Step::Show,
+        (Shown::Visible, true) => Step::Redraw,
+        (Shown::Visible, false) if can_hide => Step::Hide,
+        (Shown::Visible, false) => Step::Close,
+        (Shown::Closed | Shown::Hidden, false) => Step::Nothing,
+    }
+}
+
 struct CoverWindowApp {
     cmd_tx: Sender<Command>,
+    can_hide: bool,
     window: Option<Arc<Window>>,
+    hidden: bool,
     context: Option<Context<Arc<Window>>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     current_cover: Option<CoverArt>,
@@ -89,6 +154,22 @@ struct CoverWindowApp {
 }
 
 impl CoverWindowApp {
+    fn shown(&self) -> Shown {
+        match self.window {
+            None => Shown::Closed,
+            Some(_) if self.hidden => Shown::Hidden,
+            Some(_) => Shown::Visible,
+        }
+    }
+
+    fn close_window(&mut self) {
+        // The surface and context hold the window, so they go first.
+        self.surface = None;
+        self.context = None;
+        self.window = None;
+        self.hidden = false;
+    }
+
     fn ensure_window(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -147,7 +228,7 @@ impl CoverWindowApp {
                 *dst = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
             }
         } else {
-            // Subtle dark placeholder when a track in the queue has no cover art.
+            // Only a hidden window has no art: paint it dark so it never keeps an old cover.
             buffer.fill(0x0018_181B);
         }
 
@@ -168,17 +249,37 @@ impl ApplicationHandler<CoverWindowEvent> for CoverWindowApp {
             CoverWindowEvent::SetCover { title, cover } => {
                 self.current_title = title;
                 self.current_cover = cover;
-                if self.current_cover.is_some() {
-                    self.ensure_window(event_loop);
-                    if let Some(win) = &self.window {
-                        win.set_title(&self.current_title);
-                        win.set_visible(true);
-                        win.request_redraw();
+                match next_step(self.shown(), self.current_cover.is_some(), self.can_hide) {
+                    Step::Open => {
+                        self.ensure_window(event_loop);
+                        self.redraw();
                     }
-                    self.redraw();
-                } else if let Some(win) = &self.window {
-                    // Hide window cleanly for tracks with no cover art.
-                    win.set_visible(false);
+                    Step::Show => {
+                        // Draw the new art before showing, so the old one never flashes.
+                        self.redraw();
+                        if let Some(win) = &self.window {
+                            win.set_title(&self.current_title);
+                            win.set_visible(true);
+                            win.request_redraw();
+                        }
+                        self.hidden = false;
+                    }
+                    Step::Redraw => {
+                        if let Some(win) = &self.window {
+                            win.set_title(&self.current_title);
+                            win.request_redraw();
+                        }
+                        self.redraw();
+                    }
+                    Step::Hide => {
+                        // Hiding keeps the window where the user dragged it.
+                        if let Some(win) = &self.window {
+                            win.set_visible(false);
+                        }
+                        self.hidden = true;
+                    }
+                    Step::Close => self.close_window(),
+                    Step::Nothing => {}
                 }
             }
             CoverWindowEvent::SetTitle(title) => {
@@ -267,5 +368,17 @@ fn map_winit_key(event: &KeyEvent, modifiers: ModifiersState) -> Option<Command>
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_without_art_closes_the_window_where_it_cannot_be_hidden() {
+        // On Wayland, hiding does nothing and the old art would stay up.
+        assert_eq!(next_step(Shown::Visible, false, false), Step::Close);
+        assert_eq!(next_step(Shown::Visible, false, true), Step::Hide);
     }
 }

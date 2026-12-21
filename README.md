@@ -161,6 +161,8 @@ The same keys work whether your terminal or the `--cover=window` cover window ha
 
 The terminal titlebar (and `--cover=window` titlebar) displays `▶ Artist - Title [1/8] (XX%)` (or `⏸` when paused) for the active track and restores your previous terminal title on exit or suspend.
 
+The cover window goes away during tracks without cover art.
+
 ## Supported Formats
 
 Decoded in 100% pure Rust (with automatic FFT resampling when the track sample rate differs from your audio device):

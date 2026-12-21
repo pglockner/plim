@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- On Wayland, the `--cover=window` window now closes during a track without cover art and opens again for the next track with art. It used to stay up showing the previous track's cover, because Wayland can't hide a window.
+
 ## 0.5 (2026-12-06 – 2026-12-11)
 
 ### Added

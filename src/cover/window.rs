@@ -49,7 +49,14 @@ impl CoverWindowHandle {
 
 /// Create the winit event loop on the main thread and return both the event loop and a thread-safe handle.
 pub fn create_event_loop() -> Result<(EventLoop<CoverWindowEvent>, CoverWindowHandle), String> {
-    let event_loop = EventLoop::<CoverWindowEvent>::with_user_event()
+    let mut builder = EventLoop::<CoverWindowEvent>::with_user_event();
+    #[cfg(target_os = "macos")]
+    {
+        // Started from a terminal, plim must not take the keyboard from it.
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        builder.with_activate_ignoring_other_apps(false);
+    }
+    let event_loop = builder
         .build()
         .map_err(|e| format!("failed to initialize cover window event loop: {e}"))?;
     let handle = CoverWindowHandle {
@@ -112,6 +119,34 @@ fn can_hide(_event_loop: &EventLoop<CoverWindowEvent>) -> bool {
     true
 }
 
+/// Put the window in front of other apps' windows without making plim the active app, so the
+/// keyboard stays with the terminal. Other windows can cover it again later.
+#[cfg(target_os = "macos")]
+fn bring_to_front(window: &Window) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: this runs on the main thread (the event loop's), and `ns_view` is the window's
+    // NSView, alive as long as `window`. `-[NSView window]` returns the NSWindow or nil.
+    unsafe {
+        let view: &AnyObject = appkit.ns_view.cast().as_ref();
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        if let Some(ns_window) = ns_window.as_ref() {
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bring_to_front(_window: &Window) {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shown {
     Closed,
@@ -122,8 +157,11 @@ enum Shown {
 /// What a new track does to the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
+    /// Create the window and bring it to the front.
     Open,
+    /// Show the hidden window again and bring it to the front.
     Show,
+    /// Draw the new art where the window is, without raising it.
     Redraw,
     Hide,
     Close,
@@ -253,6 +291,9 @@ impl ApplicationHandler<CoverWindowEvent> for CoverWindowApp {
                     Step::Open => {
                         self.ensure_window(event_loop);
                         self.redraw();
+                        if let Some(win) = &self.window {
+                            bring_to_front(win);
+                        }
                     }
                     Step::Show => {
                         // Draw the new art before showing, so the old one never flashes.
@@ -261,6 +302,7 @@ impl ApplicationHandler<CoverWindowEvent> for CoverWindowApp {
                             win.set_title(&self.current_title);
                             win.set_visible(true);
                             win.request_redraw();
+                            bring_to_front(win);
                         }
                         self.hidden = false;
                     }
@@ -380,5 +422,12 @@ mod tests {
         // On Wayland, hiding does nothing and the old art would stay up.
         assert_eq!(next_step(Shown::Visible, false, false), Step::Close);
         assert_eq!(next_step(Shown::Visible, false, true), Step::Hide);
+    }
+
+    #[test]
+    fn window_is_raised_only_when_it_appears() {
+        assert_eq!(next_step(Shown::Closed, true, true), Step::Open);
+        assert_eq!(next_step(Shown::Hidden, true, true), Step::Show);
+        assert_eq!(next_step(Shown::Visible, true, true), Step::Redraw);
     }
 }

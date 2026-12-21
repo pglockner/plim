@@ -14,7 +14,7 @@ include = ["/src/**/*.rs", "/CHANGELOG.md", "/LICENSE", "/README.md"]
 
 [features]
 default = ["cover-window"]
-cover-window = ["dep:winit", "dep:softbuffer"]
+cover-window = ["dep:winit", "dep:softbuffer", "dep:objc2"]
 
 [dependencies]
 base64 = "0.22"
@@ -36,6 +36,10 @@ winit = { version = "0.30", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Brings the cover window to the front without taking the keyboard (the version winit uses)
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.5", optional = true }
 
 [profile.release]
 lto = "thin"

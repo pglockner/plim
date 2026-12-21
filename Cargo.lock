@@ -1612,6 +1612,7 @@ dependencies = [
  "glob",
  "image",
  "libc",
+ "objc2 0.5.3",
  "rtrb",
  "rubato",
  "serde",

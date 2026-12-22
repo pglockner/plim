@@ -1,26 +1,18 @@
 # Changelog
 
-## Unreleased
-
-### Added
-
-- On Linux, the `--cover=window` window has the Wayland app ID and X11 class `plim`, so window manager rules can match it. It had none on Wayland before, and its title changes with every track.
-
-### Fixes
-
-- On Wayland, the `--cover=window` window now closes during a track without cover art and opens again for the next track with art. It used to stay up showing the previous track's cover, because Wayland can't hide a window.
-- On macOS, the `--cover=window` window now opens in front of other windows, also when it comes back after a track without cover art, and the keyboard stays with the terminal. It used to open behind the terminal, or, depending on how plim was started, to take the keyboard from it.
-
-## 0.5 (2026-12-06 – 2026-12-11)
+## 0.5 (2026-12-06 – 2026-12-21)
 
 ### Added
 
 - `--info` prints each input's title line, embedded cover (kind and size, never drawn), codec, duration, and tags as plain text, then exits. It plays nothing and never touches the audio device, terminal mode, window title, or control socket. A file that can't be read gets one line on stderr while the others are still printed, and the exit status is 1. Playback flags are rejected alongside it.
 - `cargo install plim` installs plim from crates.io.
+- On Linux, the `--cover=window` window has the Wayland app ID and X11 class `plim`, so window manager rules can match it. It had none on Wayland before, and its title changes with every track.
 
 ### Fixes
 
 - The prebuilt Linux binaries run on Ubuntu 22.04, Debian 12, and other systems with glibc 2.35 or newer. They needed glibc 2.39 before.
+- On Wayland, the `--cover=window` window now closes during a track without cover art and opens again for the next track with art. It used to stay up showing the previous track's cover, because Wayland can't hide a window.
+- On macOS, the `--cover=window` window now opens in front of other windows, also when it comes back after a track without cover art, and the keyboard stays with the terminal. It used to open behind the terminal, or, depending on how plim was started, to take the keyboard from it.
 
 ## 0.4 (2026-12-05)
 

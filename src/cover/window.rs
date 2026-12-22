@@ -296,7 +296,9 @@ impl ApplicationHandler<CoverWindowEvent> for CoverWindowApp {
                         }
                     }
                     Step::Show => {
-                        // Draw the new art before showing, so the old one never flashes.
+                        // Draw the new art before showing, so the old one never flashes (macOS
+                        // keeps what is drawn while hidden; X11 drops it, and the request below
+                        // paints the window once it is mapped).
                         self.redraw();
                         if let Some(win) = &self.window {
                             win.set_title(&self.current_title);
@@ -342,6 +344,8 @@ impl ApplicationHandler<CoverWindowEvent> for CoverWindowApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        // Events from a window that was just closed (Wayland) or hidden are still handled: a key
+        // pressed or a close asked for just before is the user's input to plim, not stale.
         match event {
             WindowEvent::CloseRequested => {
                 let _ = self.cmd_tx.send(Command::Quit);
@@ -422,6 +426,16 @@ mod tests {
         // On Wayland, hiding does nothing and the old art would stay up.
         assert_eq!(next_step(Shown::Visible, false, false), Step::Close);
         assert_eq!(next_step(Shown::Visible, false, true), Step::Hide);
+        // The next track with art opens a new window.
+        assert_eq!(next_step(Shown::Closed, true, false), Step::Open);
+    }
+
+    #[test]
+    fn track_without_art_never_opens_or_shows_the_window() {
+        // A first track without art, and a second one in a row.
+        assert_eq!(next_step(Shown::Closed, false, true), Step::Nothing);
+        assert_eq!(next_step(Shown::Closed, false, false), Step::Nothing);
+        assert_eq!(next_step(Shown::Hidden, false, true), Step::Nothing);
     }
 
     #[test]

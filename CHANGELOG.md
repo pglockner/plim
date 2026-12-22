@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- On Linux, the `--cover=window` window has the Wayland app ID and X11 class `plim`, so window manager rules can match it. It had none on Wayland before, and its title changes with every track.
+
 ### Fixes
 
 - On Wayland, the `--cover=window` window now closes during a track without cover art and opens again for the next track with art. It used to stay up showing the previous track's cover, because Wayland can't hide a window.

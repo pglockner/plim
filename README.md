@@ -161,7 +161,7 @@ The same keys work whether your terminal or the `--cover=window` cover window ha
 
 The terminal titlebar (and `--cover=window` titlebar) displays `▶ Artist - Title [1/8] (XX%)` (or `⏸` when paused) for the active track and restores your previous terminal title on exit or suspend.
 
-The cover window goes away during tracks without cover art. On macOS it opens in front of your other windows and leaves the keyboard with your terminal.
+The cover window goes away during tracks without cover art. On macOS it opens in front of your other windows and leaves the keyboard with your terminal. On Linux its Wayland app ID and X11 class are `plim`, so window manager rules can match it.
 
 ## Supported Formats
 

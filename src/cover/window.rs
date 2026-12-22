@@ -72,7 +72,7 @@ pub fn run_event_loop(
 ) -> Result<(), String> {
     let mut app = CoverWindowApp {
         cmd_tx,
-        can_hide: can_hide(&event_loop),
+        can_hide: free_unix::can_hide(&event_loop),
         window: None,
         hidden: false,
         context: None,
@@ -87,9 +87,7 @@ pub fn run_event_loop(
         .map_err(|e| format!("cover window event loop error: {e}"))
 }
 
-/// Wayland has no way to hide a window (winit's `set_visible` does nothing there), so the window
-/// is closed instead. The same Linux binary also runs on X11, so this is checked at run time.
-/// The `cfg` names the systems where winit has a Wayland backend.
+/// What differs on Linux and the BSDs, the systems where winit has Wayland and X11 backends.
 #[cfg(all(
     unix,
     not(any(
@@ -100,9 +98,26 @@ pub fn run_event_loop(
         target_os = "emscripten"
     ))
 ))]
-fn can_hide(event_loop: &EventLoop<CoverWindowEvent>) -> bool {
-    use winit::platform::wayland::EventLoopExtWayland;
-    !event_loop.is_wayland()
+mod free_unix {
+    use winit::event_loop::EventLoop;
+    use winit::platform::wayland::{EventLoopExtWayland, WindowAttributesExtWayland};
+    use winit::window::WindowAttributes;
+
+    use super::CoverWindowEvent;
+
+    /// Wayland has no way to hide a window (winit's `set_visible` does nothing there), so the
+    /// window is closed instead. The same Linux binary also runs on X11, so this is checked at
+    /// run time.
+    pub fn can_hide(event_loop: &EventLoop<CoverWindowEvent>) -> bool {
+        !event_loop.is_wayland()
+    }
+
+    /// Name the window `plim` (the Wayland app ID and the X11 `WM_CLASS`), so window manager
+    /// rules can match it; its title changes with every track. winit keeps one name for both,
+    /// so this one call sets the two.
+    pub fn with_app_name(attrs: WindowAttributes) -> WindowAttributes {
+        attrs.with_name("plim", "plim")
+    }
 }
 
 #[cfg(not(all(
@@ -115,8 +130,19 @@ fn can_hide(event_loop: &EventLoop<CoverWindowEvent>) -> bool {
         target_os = "emscripten"
     ))
 )))]
-fn can_hide(_event_loop: &EventLoop<CoverWindowEvent>) -> bool {
-    true
+mod free_unix {
+    use winit::event_loop::EventLoop;
+    use winit::window::WindowAttributes;
+
+    use super::CoverWindowEvent;
+
+    pub fn can_hide(_event_loop: &EventLoop<CoverWindowEvent>) -> bool {
+        true
+    }
+
+    pub fn with_app_name(attrs: WindowAttributes) -> WindowAttributes {
+        attrs
+    }
 }
 
 /// Put the window in front of other apps' windows without making plim the active app, so the
@@ -217,6 +243,7 @@ impl CoverWindowApp {
             .with_inner_size(LogicalSize::new(DEFAULT_WINDOW_PX, DEFAULT_WINDOW_PX))
             .with_decorations(false)
             .with_resizable(false);
+        let attrs = free_unix::with_app_name(attrs);
 
         match event_loop.create_window(attrs) {
             Ok(win) => {

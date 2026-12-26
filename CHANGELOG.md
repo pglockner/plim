@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- On macOS, keys work when standard input is `/dev/tty`, as with `find . -name '*.flac' -print0 | xargs -0 -o plim` or `plim song.flac </dev/tty`. Every key was ignored there, `Ctrl+C` included, and one processor core ran at full load. `--graphics=probe` now hears the terminal's answer there too.
+- On macOS and Linux, `Ctrl+Z` suspends the whole job plim is part of, so the shell prompt comes back when plim was started by `find -exec`, `xargs -o`, a pipeline such as `plim song.flac | tee log`, or a shell script. Stopping plim alone left the terminal seeming to hang.
+
 ## 0.5 (2026-12-06 – 2026-12-26)
 
 ### Added

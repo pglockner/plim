@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- On macOS, keys work when standard input is `/dev/tty`, as with `find . -name '*.flac' -print0 | xargs -0 -o plim` or `plim song.flac </dev/tty`. Every key was ignored there, `Ctrl+C` included, and one processor core ran at full load. `--graphics=probe` now hears the terminal's answer there too. With standard input from `/dev/tty`, `Ctrl+Z` now suspends the whole command, so the shell prompt comes back under `xargs -o`.
+
 ## 0.5 (2026-12-06 – 2026-12-26)
 
 ### Added

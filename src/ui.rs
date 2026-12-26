@@ -62,11 +62,124 @@ pub fn stdout_supports_ansi() -> bool {
         .unwrap_or(true)
 }
 
-/// Suspend the current process via `SIGTSTP` on Unix (standard `Ctrl+Z` job control).
+/// Stdin was opened from `/dev/tty` (`xargs -o plim`, `plim song </dev/tty`).
+#[cfg(unix)]
+static STDIN_FROM_DEV_TTY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+fn stdin_is_dev_tty() -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let stdin = io::stdin().as_fd().try_clone_to_owned();
+    let stdin = stdin.and_then(|fd| std::fs::File::from(fd).metadata());
+    let dev_tty = std::fs::metadata("/dev/tty");
+    matches!((stdin, dev_tty), (Ok(a), Ok(b)) if a.rdev() == b.rdev())
+}
+
+/// macOS can watch a terminal under its own name, but not as `/dev/tty`: kqueue, which crossterm
+/// reads keys through, refuses it, and `poll` (the `--graphics=probe` reply) does too. Put the
+/// controlling terminal's own device on stdin instead.
+#[cfg(target_os = "macos")]
+fn reopen_stdin_by_device_name() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // From `stdlib.h`. The `libc` crate binds only `devname`, which answers in a shared buffer.
+    unsafe extern "C" {
+        fn devname_r(
+            dev: libc::dev_t,
+            mode: libc::mode_t,
+            buf: *mut libc::c_char,
+            len: libc::c_int,
+        ) -> *mut libc::c_char;
+    }
+
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `proc_bsdinfo` is plain data, and `proc_pidinfo` writes at most `size` bytes into it.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let got = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    // `u32::MAX` is `NODEV`: there is no controlling terminal.
+    if got != size || info.e_tdev == u32::MAX {
+        return;
+    }
+    let mut name = [0u8; 64];
+    // SAFETY: `devname_r` writes at most `name.len()` bytes, the NUL included, into `name`.
+    let found = unsafe {
+        devname_r(
+            info.e_tdev as libc::dev_t,
+            libc::S_IFCHR,
+            name.as_mut_ptr().cast(),
+            name.len() as libc::c_int,
+        )
+    };
+    let Ok(name) = std::ffi::CStr::from_bytes_until_nul(&name) else {
+        return;
+    };
+    if found.is_null() {
+        return;
+    }
+    let path = Path::new("/dev").join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path);
+    if let Ok(terminal) = terminal {
+        // SAFETY: `terminal` is open, and `dup2` only changes which file descriptor 0 refers to.
+        // It does so in one step, so another thread never finds stdin closed.
+        unsafe { libc::dup2(terminal.as_raw_fd(), libc::STDIN_FILENO) };
+    }
+}
+
+/// Whether crossterm can watch stdin for keys. Raw mode turns `Ctrl+C` into a key, so entering
+/// it without a reader would leave nothing that could stop plim.
+///
+/// It asks without reading, because crossterm's reader does not come back from a `Ctrl+D` or an
+/// unfinished escape sequence waiting on the terminal. Stdin is a terminal whenever this is
+/// asked, so it is the descriptor crossterm reads.
+#[cfg(unix)]
+fn keys_readable() -> bool {
+    let mut stdin = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the count names the one `pollfd`, and the zero timeout returns at once.
+    let answered = unsafe { libc::poll(&mut stdin, 1, 0) };
+    // macOS answers `POLLNVAL` for `/dev/tty`, which its kqueue refuses as well.
+    answered >= 0 && stdin.revents & libc::POLLNVAL == 0
+}
+
+#[cfg(not(unix))]
+fn keys_readable() -> bool {
+    true
+}
+
+/// Suspend via `SIGTSTP` on Unix (standard `Ctrl+Z` job control).
+///
+/// With stdin from `/dev/tty`, plim shares its job with whatever ran it (`xargs -o`), and the
+/// shell takes the terminal back only once that has stopped too, so stop the whole process
+/// group, as the terminal's own `Ctrl+Z` would.
 #[cfg(unix)]
 pub fn raise_sigtstp() {
-    // SAFETY: raising SIGTSTP invokes standard OS job-control stop behavior.
+    // SAFETY: these calls send or ignore SIGTSTP, the standard OS job-control stop.
     unsafe {
+        if STDIN_FROM_DEV_TTY.load(Ordering::SeqCst) {
+            // Ignore our own copy of the group's signal: it may arrive on any thread, late.
+            // `raise` below stops plim before it returns.
+            let ours = libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+            libc::kill(0, libc::SIGTSTP);
+            libc::signal(libc::SIGTSTP, ours);
+        }
         libc::raise(libc::SIGTSTP);
     }
 }
@@ -167,6 +280,12 @@ pub struct TerminalGuard {
 impl TerminalGuard {
     pub fn enter() -> Self {
         install_panic_hook();
+        #[cfg(unix)]
+        if stdin_is_dev_tty() {
+            STDIN_FROM_DEV_TTY.store(true, Ordering::SeqCst);
+            #[cfg(target_os = "macos")]
+            reopen_stdin_by_device_name();
+        }
         let mut guard = Self {
             raw_enabled: false,
             title_pushed: false,
@@ -184,16 +303,18 @@ impl TerminalGuard {
     pub fn sync_foreground(&mut self) -> bool {
         let fg = is_foreground_tty();
         if fg && !self.raw_enabled {
-            if terminal::enable_raw_mode().is_ok() {
+            if keys_readable() && terminal::enable_raw_mode().is_ok() {
                 RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
                 self.raw_enabled = true;
-            }
-            if stdout_supports_ansi() && !self.title_pushed {
-                let mut out = io::stdout().lock();
-                let _ = out.write_all(b"\x1b[22;0t");
-                let _ = out.flush();
-                TITLE_PUSHED.store(true, Ordering::SeqCst);
-                self.title_pushed = true;
+                // Only with raw mode on, which is when plim sets a title and `suspend` runs on
+                // the way to the background.
+                if stdout_supports_ansi() && !self.title_pushed {
+                    let mut out = io::stdout().lock();
+                    let _ = out.write_all(b"\x1b[22;0t");
+                    let _ = out.flush();
+                    TITLE_PUSHED.store(true, Ordering::SeqCst);
+                    self.title_pushed = true;
+                }
             }
         } else if !fg && self.raw_enabled {
             self.suspend();
@@ -1041,6 +1162,213 @@ mod tests {
             map_crossterm_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)),
             Some(Command::Suspend)
         );
+    }
+
+    /// This test binary, to run only the test `name` in a child process.
+    #[cfg(unix)]
+    fn rerun(name: &str) -> std::process::Command {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", &format!("ui::tests::{name}"), "--nocapture"]);
+        command
+    }
+
+    /// A child process that is killed and reaped however the test ends.
+    #[cfg(unix)]
+    struct TestChild {
+        process: std::process::Child,
+        reaped: bool,
+    }
+
+    #[cfg(unix)]
+    impl TestChild {
+        fn spawn(command: &mut std::process::Command) -> Self {
+            Self {
+                process: command.spawn().unwrap(),
+                reaped: false,
+            }
+        }
+
+        /// The wait status once the child has stopped or ended, `None` if it is still running
+        /// after `limit`. `keyboard` is read meanwhile: a child can block on its way out until
+        /// what its terminal wrote has been taken.
+        fn wait_change(
+            &mut self,
+            limit: Duration,
+            mut keyboard: Option<&mut std::fs::File>,
+        ) -> Option<libc::c_int> {
+            let deadline = Instant::now() + limit;
+            let flags = libc::WUNTRACED | libc::WNOHANG;
+            let mut status = 0;
+            loop {
+                // SAFETY: `status` outlives the call, and the process is our own child.
+                let changed =
+                    unsafe { libc::waitpid(self.process.id() as i32, &mut status, flags) };
+                if changed > 0 {
+                    self.reaped = !libc::WIFSTOPPED(status);
+                    return Some(status);
+                }
+                let interrupted =
+                    || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+                assert!(changed == 0 || interrupted(), "waitpid failed");
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                if let Some(keyboard) = keyboard.as_deref_mut() {
+                    drain(keyboard);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestChild {
+        fn drop(&mut self) {
+            if !self.reaped {
+                let _ = self.process.kill();
+                self.wait_change(Duration::from_secs(5), None);
+            }
+        }
+    }
+
+    /// Take whatever the terminal has written, without waiting for more.
+    #[cfg(unix)]
+    fn drain(keyboard: &mut std::fs::File) {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let mut ready = libc::pollfd {
+            fd: keyboard.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the count names the one `pollfd`, and the zero timeout returns at once.
+        if unsafe { libc::poll(&mut ready, 1, 0) } > 0 {
+            let _ = keyboard.read(&mut [0; 256]);
+        }
+    }
+
+    /// A new pty: the keyboard end, and the name of the terminal end.
+    #[cfg(unix)]
+    fn new_pty() -> (std::fs::File, String) {
+        use std::ffi::CStr;
+        use std::os::fd::FromRawFd;
+
+        // `ptsname` answers in one shared buffer.
+        static NAMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _naming = NAMING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // SAFETY: the descriptor from `posix_openpt` is checked and then owned by `keyboard`;
+        // `ptsname`'s string is checked and copied while `NAMING` is held.
+        unsafe {
+            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+            assert!(fd >= 0);
+            let keyboard = std::fs::File::from_raw_fd(fd);
+            assert!(libc::grantpt(fd) == 0 && libc::unlockpt(fd) == 0);
+            let name = libc::ptsname(fd);
+            assert!(!name.is_null());
+            let name = CStr::from_ptr(name).to_str().unwrap().to_owned();
+            (keyboard, name)
+        }
+    }
+
+    /// In a child: take `pty` as the controlling terminal and open `stdin` as standard input.
+    #[cfg(unix)]
+    fn take_terminal(pty: &str, stdin: &str) {
+        use std::ffi::CString;
+
+        let (pty, stdin) = (CString::new(pty).unwrap(), CString::new(stdin).unwrap());
+        // SAFETY: plain calls on NUL-terminated paths; each result is checked.
+        unsafe {
+            assert!(libc::setsid() > 0);
+            let terminal = libc::open(pty.as_ptr(), libc::O_RDWR);
+            assert!(terminal >= 0 && libc::ioctl(terminal, libc::TIOCSCTTY as _, 0) == 0);
+            let input = libc::open(stdin.as_ptr(), libc::O_RDONLY);
+            assert!(input >= 0 && libc::dup2(input, libc::STDIN_FILENO) == 0);
+        }
+    }
+
+    /// Keys were dead on macOS when stdin was `/dev/tty` (`xargs -o plim`). The test runs
+    /// itself again as a child that takes a new pty as its controlling terminal and `/dev/tty`
+    /// as stdin, then types `q` into the pty.
+    #[cfg(unix)]
+    #[test]
+    fn keys_are_read_when_stdin_is_dev_tty() {
+        use std::io::{BufRead, BufReader};
+
+        const PTY: &str = "PLIM_TEST_PTY";
+
+        if let Ok(pty) = std::env::var(PTY) {
+            take_terminal(&pty, "/dev/tty");
+            let guard = TerminalGuard::enter();
+            assert!(guard.is_foreground_active(), "raw mode is off");
+            println!("plim-test-ready");
+            let key = poll_terminal_command(Duration::from_secs(10));
+            assert_eq!(key, Some(Command::Quit));
+            return;
+        }
+
+        let limit = Duration::from_secs(10);
+        let (mut keyboard, pty) = new_pty();
+        let mut child = TestChild::spawn(
+            rerun("keys_are_read_when_stdin_is_dev_tty")
+                .env(PTY, pty)
+                .stdout(std::process::Stdio::piped()),
+        );
+        let output = BufReader::new(child.process.stdout.take().unwrap());
+        let (send, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                let _ = send.send(line);
+            }
+        });
+        while !lines
+            .recv_timeout(limit)
+            .expect("the child is not ready")
+            .contains("plim-test-ready")
+        {}
+        keyboard.write_all(b"q").unwrap();
+        let status = child.wait_change(limit * 2, Some(&mut keyboard));
+        assert_eq!(status, Some(0), "q was not read");
+    }
+
+    /// A `Ctrl+D` typed before plim took the terminal, or while it was stopped, hung it: asking
+    /// crossterm whether keys can be read made it read, and that read never came back. The test
+    /// runs itself again as a child on a pty where the input is already waiting.
+    #[cfg(unix)]
+    #[test]
+    fn waiting_ctrl_d_does_not_hang_the_terminal_guard() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const PTY: &str = "PLIM_TEST_CTRL_D_PTY";
+
+        if let Ok(pty) = std::env::var(PTY) {
+            take_terminal(&pty, &pty);
+            let guard = TerminalGuard::enter();
+            assert!(guard.is_foreground_active(), "raw mode is off");
+            return;
+        }
+
+        // The second one is an unfinished escape sequence.
+        for typed in [&b"\x04"[..], b"\x1b[\x04"] {
+            let (mut keyboard, pty) = new_pty();
+            // Held open, so the terminal keeps what is typed until the child reads it.
+            let _terminal = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(&pty)
+                .unwrap();
+            keyboard.write_all(typed).unwrap();
+            let mut child = TestChild::spawn(
+                rerun("waiting_ctrl_d_does_not_hang_the_terminal_guard")
+                    .env(PTY, pty)
+                    .stdout(std::process::Stdio::null()),
+            );
+            let status = child.wait_change(Duration::from_secs(10), Some(&mut keyboard));
+            assert_eq!(status, Some(0), "typed {typed:?}: hung, or failed");
+        }
     }
 
     #[test]

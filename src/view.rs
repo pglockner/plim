@@ -24,13 +24,13 @@ const MAGENTA: &str = "\x1b[35m";
 const BOLD_MAGENTA: &str = "\x1b[1;35m";
 const YELLOW: &str = "\x1b[33m";
 
+/// Left column: moving through the music. Right column: sound, view and leaving.
 const HELP_ROWS: &[(&str, &str, &str, &str)] = &[
-    ("Space / p", "Pause / resume", "← / →", "Seek -5s/+5s"),
-    ("↓ / ↑", "Seek -60s/+60s", "9 / 0", "Volume - / +"),
-    ("- / +", "Volume - / +", "m", "Toggle mute"),
-    ("< / > , .", "Prev / Next", "Enter", "Next track"),
-    ("v", "Cycle view mode", "Ctrl+Z", "Suspend (bg)"),
-    ("?", "Toggle help", "q / Esc", "Quit"),
+    ("Space / p", "Pause / resume", "9/0, -/+", "Volume - / +"),
+    ("← / →", "Seek -5s/+5s", "m", "Toggle mute"),
+    ("↓ / ↑", "Seek -60s/+60s", "v", "Cycle view"),
+    ("< / ,", "Previous track", "Ctrl+Z", "Suspend (bg)"),
+    ("> / . / Enter", "Next track", "q / Esc", "Quit"),
 ];
 
 /// What the terminal on stdout accepts.
@@ -438,9 +438,9 @@ pub fn help(term: Term) -> Vec<String> {
     let rows = HELP_ROWS.iter().map(|(k1, d1, k2, d2)| {
         Line::new(term)
             .text("  ")
-            .paint(CYAN, &format!("{k1:<9}"))
-            .text(&format!("   {d1:<16}   "))
-            .paint(CYAN, &format!("{k2:<7}"))
+            .paint(CYAN, &format!("{k1:<13}"))
+            .text(&format!("  {d1:<14}   "))
+            .paint(CYAN, &format!("{k2:<8}"))
             .text(&format!("   {d2}"))
             .end()
     });
@@ -557,6 +557,15 @@ mod tests {
         );
         info.tags.album = None;
         assert_eq!(album_line(&info, Term::Dumb), None);
+    }
+
+    /// `hide_help` and the redraw count one screen row per line, so no line may wrap in a
+    /// terminal as wide as the box.
+    #[test]
+    fn help_lines_fit_the_box() {
+        for line in help(Term::Mono) {
+            assert!(line.chars().count() <= 57, "{line:?}");
+        }
     }
 
     #[test]

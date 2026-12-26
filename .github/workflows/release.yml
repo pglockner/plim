@@ -108,8 +108,36 @@ jobs:
         with:
           key: release-${{ matrix.target }}${{ matrix.container }}
 
+      # The variable is read for the Windows target only. It builds Microsoft's C runtime into
+      # plim.exe, so the zip needs no Visual C++ Redistributable.
       - name: Build release binary
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Needs no Visual C++ runtime DLL (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $exe = "target/${{ matrix.target }}/release/plim.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" |
+            Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $output = & $dumpbin /nologo /dependents $exe
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed: $output" }
+          $dlls = @($output | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' })
+          "plim.exe imports:"
+          $dlls
+          # Every Windows program imports kernel32, so without it the list was misread.
+          if ($dlls -notcontains 'kernel32.dll') { throw "no kernel32.dll in the list of imports" }
+          $runtime = @($dlls | Where-Object { $_ -match '^(vcruntime|msvcp|api-ms-win-crt-)' })
+          if ($runtime) {
+            "::error::plim.exe needs the Visual C++ runtime: $($runtime -join ', ')"
+            exit 1
+          }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "plim.exe --version failed" }
 
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'

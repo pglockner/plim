@@ -196,12 +196,10 @@ impl TrackDecoder {
                 .ok()
                 .and_then(|ts| tb.calc_time(ts))
                 .map(|t| t.as_secs_f64())
-                .or_else(|| {
-                    if sample_rate > 0 {
-                        Some(frames as f64 / sample_rate as f64)
-                    } else {
-                        None
-                    }
+                .or(if sample_rate > 0 {
+                    Some(frames as f64 / sample_rate as f64)
+                } else {
+                    None
                 }),
             (Some(frames), None) if sample_rate > 0 => Some(frames as f64 / sample_rate as f64),
             _ => None,

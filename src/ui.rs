@@ -620,7 +620,7 @@ impl<W: Write> Screen<W> {
         }
         let lines = view::help(self.term);
         for line in &lines {
-            text.push_str(&format!("\r\n{line}\x1b[K"));
+            text.push_str(&format!("\r\n\x1b[K{line}"));
         }
         text.push_str(&format!(
             "\x1b[{}A\r{}\x1b[K",
@@ -836,8 +836,22 @@ mod tests {
                     "{mode:?}, crafted={crafted}: {out:?}"
                 );
                 // The help and the status line were really written.
-                assert!(out.contains("Toggle help") && out.contains("00:00:04"));
+                assert!(out.contains("Pause / resume") && out.contains("00:00:04"));
             }
+        }
+    }
+
+    /// After a line as wide as the terminal the cursor is still on the last column, so an erase
+    /// there takes the line's last character: each help line is cleared first.
+    #[test]
+    fn help_lines_are_cleared_before_they_are_written() {
+        let mode = OutputVerbosity::Normal;
+        let mut screen = Screen::with_output(Vec::new(), Term::Color, mode, false, true, || true);
+        screen.toggle_help();
+        let out = String::from_utf8(screen.out).unwrap();
+        for line in view::help(Term::Color) {
+            assert!(out.contains(&format!("\x1b[K{line}")), "{line:?}");
+            assert!(!out.contains(&format!("{line}\x1b[K")), "{line:?}");
         }
     }
 

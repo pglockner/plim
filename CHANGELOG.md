@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The `?` key help groups similar keys into two columns: moving through the music on the left; sound, view, suspending, and quitting on the right. The volume keys share one line, and `?` is no longer listed because the line under the help already names it. No key does anything different.
+
 ## 0.5 (2026-12-06 – 2026-12-21)
 
 ### Added

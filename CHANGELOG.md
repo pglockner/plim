@@ -1,12 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### Changed
-
-- The `?` key help groups similar keys into two columns: moving through the music on the left; sound, view, suspending, and quitting on the right. The volume keys share one line, and `?` is no longer listed because the line under the help already names it. No key does anything different.
-
-## 0.5 (2026-12-06 – 2026-12-21)
+## 0.5 (2026-12-06 – 2026-12-26)
 
 ### Added
 
@@ -14,11 +8,16 @@
 - `cargo install plim` installs plim from crates.io.
 - On Linux, the `--cover=window` window has the Wayland app ID and X11 class `plim`, so window manager rules can match it. It had none on Wayland before, and its title changes with every track.
 
+### Changed
+
+- The `?` key help groups similar keys into two columns: moving through the music on the left; sound, view, suspending, and quitting on the right. The volume keys share one line, and `?` is no longer listed because the line under the help already names it. No key does anything different.
+
 ### Fixes
 
 - The prebuilt Linux binaries run on Ubuntu 22.04, Debian 12, and other systems with glibc 2.35 or newer. They needed glibc 2.39 before.
 - On Wayland, the `--cover=window` window now closes during a track without cover art and opens again for the next track with art. It used to stay up showing the previous track's cover, because Wayland can't hide a window.
 - On macOS, the `--cover=window` window now opens in front of other windows, also when it comes back after a track without cover art, and the keyboard stays with the terminal. It used to open behind the terminal, or, depending on how plim was started, to take the keyboard from it.
+- In a terminal exactly 57 columns wide, the lines above and below the `?` key help no longer lose their last character.
 
 ## 0.4 (2026-12-05)
 

@@ -63,10 +63,7 @@ pub fn stdout_supports_ansi() -> bool {
 }
 
 /// Stdin was opened from `/dev/tty` (`xargs -o plim`, `plim song </dev/tty`).
-#[cfg(unix)]
-static STDIN_FROM_DEV_TTY: AtomicBool = AtomicBool::new(false);
-
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn stdin_is_dev_tty() -> bool {
     use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
@@ -166,20 +163,20 @@ fn keys_readable() -> bool {
 
 /// Suspend via `SIGTSTP` on Unix (standard `Ctrl+Z` job control).
 ///
-/// With stdin from `/dev/tty`, plim shares its job with whatever ran it (`xargs -o`), and the
-/// shell takes the terminal back only once that has stopped too, so stop the whole process
-/// group, as the terminal's own `Ctrl+Z` would.
+/// The whole process group stops, as with the terminal's own `Ctrl+Z`, which raw mode turns off:
+/// whatever shares plim's job (`find`, `xargs`, a pipeline, a script) has to stop too, or the
+/// shell keeps waiting for it. A plim that was started ignoring the signal stops nothing.
 #[cfg(unix)]
 pub fn raise_sigtstp() {
     // SAFETY: these calls send or ignore SIGTSTP, the standard OS job-control stop.
     unsafe {
-        if STDIN_FROM_DEV_TTY.load(Ordering::SeqCst) {
-            // Ignore our own copy of the group's signal: it may arrive on any thread, late.
-            // `raise` below stops plim before it returns.
-            let ours = libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+        // Ignore our own copy of the group's signal: it may arrive on any thread, late.
+        // `raise` below stops plim before it returns.
+        let ours = libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+        if ours != libc::SIG_IGN {
             libc::kill(0, libc::SIGTSTP);
-            libc::signal(libc::SIGTSTP, ours);
         }
+        libc::signal(libc::SIGTSTP, ours);
         libc::raise(libc::SIGTSTP);
     }
 }
@@ -280,10 +277,8 @@ pub struct TerminalGuard {
 impl TerminalGuard {
     pub fn enter() -> Self {
         install_panic_hook();
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         if stdin_is_dev_tty() {
-            STDIN_FROM_DEV_TTY.store(true, Ordering::SeqCst);
-            #[cfg(target_os = "macos")]
             reopen_stdin_by_device_name();
         }
         let mut guard = Self {
@@ -1368,6 +1363,70 @@ mod tests {
             );
             let status = child.wait_change(Duration::from_secs(10), Some(&mut keyboard));
             assert_eq!(status, Some(0), "typed {typed:?}: hung, or failed");
+        }
+    }
+
+    /// `Ctrl+Z` stopped only plim, so the shell kept waiting for `find`, `tee` or a script. The
+    /// test runs itself again as a child in the process group of a `sleep` that stands for them.
+    /// A child that ignores `SIGTSTP` must leave the group running.
+    #[cfg(unix)]
+    #[test]
+    fn suspending_stops_the_whole_job_unless_ignored() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "PLIM_TEST_SUSPEND";
+
+        if std::env::var_os(CHILD).is_some() {
+            raise_sigtstp();
+            return;
+        }
+
+        // Set in each child, however the tests themselves were started.
+        fn with_sigtstp(command: &mut Command, action: libc::sighandler_t) -> &mut Command {
+            // SAFETY: between fork and exec the closure only calls `signal`, which is
+            // async-signal-safe.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::signal(libc::SIGTSTP, action);
+                    Ok(())
+                })
+            }
+        }
+        let stopped_by = |status| libc::WIFSTOPPED(status).then(|| libc::WSTOPSIG(status));
+
+        for ignore in [false, true] {
+            let mut job = TestChild::spawn(with_sigtstp(
+                Command::new("sleep").arg("60").process_group(0),
+                libc::SIG_DFL,
+            ));
+            let group = job.process.id() as i32;
+            let mut plim = TestChild::spawn(with_sigtstp(
+                rerun("suspending_stops_the_whole_job_unless_ignored")
+                    .env(CHILD, "1")
+                    .process_group(group)
+                    .stdout(Stdio::null()),
+                if ignore { libc::SIG_IGN } else { libc::SIG_DFL },
+            ));
+
+            // The child stops itself, or runs to its end when it ignores the signal.
+            let limit = Duration::from_secs(10);
+            let status = plim.wait_change(limit, None).expect("the child hung");
+            if ignore {
+                assert_eq!(status, 0, "the child failed");
+            } else {
+                assert_eq!(stopped_by(status), Some(libc::SIGTSTP), "plim");
+            }
+            let limit = if ignore {
+                Duration::from_millis(500)
+            } else {
+                limit
+            };
+            assert_eq!(
+                job.wait_change(limit, None).and_then(stopped_by),
+                (!ignore).then_some(libc::SIGTSTP),
+                "ignore={ignore}: the rest of the job"
+            );
         }
     }
 

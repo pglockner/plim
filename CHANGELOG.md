@@ -1,12 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Fixes
-
-- On macOS, keys work when standard input is `/dev/tty`, as with `find . -name '*.flac' -print0 | xargs -0 -o plim` or `plim song.flac </dev/tty`. Every key was ignored there, `Ctrl+C` included, and one processor core ran at full load. `--graphics=probe` now hears the terminal's answer there too.
-- On macOS and Linux, `Ctrl+Z` suspends the whole job plim is part of, so the shell prompt comes back when plim was started by `find -exec`, `xargs -o`, a pipeline such as `plim song.flac | tee log`, or a shell script. Stopping plim alone left the terminal seeming to hang.
-
 ## 0.5 (2026-12-06 – 2026-12-26)
 
 ### Added
@@ -25,6 +18,9 @@
 - On Wayland, the `--cover=window` window now closes during a track without cover art and opens again for the next track with art. It used to stay up showing the previous track's cover, because Wayland can't hide a window.
 - On macOS, the `--cover=window` window now opens in front of other windows, also when it comes back after a track without cover art, and the keyboard stays with the terminal. It used to open behind the terminal, or, depending on how plim was started, to take the keyboard from it.
 - In a terminal exactly 57 columns wide, the lines above and below the `?` key help no longer lose their last character.
+- On macOS, keys work when standard input is `/dev/tty`, as with `find . -name '*.flac' -print0 | xargs -0 -o plim` or `plim song.flac </dev/tty`. Every key was ignored there, `Ctrl+C` included, and one processor core ran at full load. `--graphics=probe` now hears the terminal's answer there too.
+- On macOS and Linux, `Ctrl+Z` suspends the whole job plim is part of, so the shell prompt comes back when plim was started by `find -exec`, `xargs -o`, a pipeline such as `plim song.flac | tee log`, or a shell script. Stopping plim alone left the terminal seeming to hang.
+- The prebuilt Windows `plim.exe` runs without Microsoft's Visual C++ runtime, which is now built into it. It needed `VCRUNTIME140.dll` before, which a fresh Windows PC may not have.
 
 ## 0.4 (2026-12-05)
 

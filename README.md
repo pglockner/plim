@@ -47,6 +47,14 @@ The trade-off is coverage: plim plays the formats under [Supported Formats](#sup
 brew install pglockner/tap/plim
 ```
 
+### Arch Linux (AUR)
+
+The [`plim-bin`](https://aur.archlinux.org/packages/plim-bin) package is maintained by the community and installs the prebuilt binary. With an AUR helper such as `yay` or `paru`:
+
+```bash
+yay -S plim-bin
+```
+
 ### Prebuilt binaries
 
 Download a release archive for macOS (Apple Silicon / Intel), Linux (`x86_64` / `aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/pglockner/plim/releases).

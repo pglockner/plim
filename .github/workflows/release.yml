@@ -139,6 +139,8 @@ jobs:
           & $exe --version
           if ($LASTEXITCODE -ne 0) { throw "plim.exe --version failed" }
 
+      # The AUR package plim-bin downloads the Linux archives by name and installs plim, README.md
+      # and LICENSE from the folder inside, so changing either breaks its next update.
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash

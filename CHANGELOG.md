@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The prebuilt macOS binaries are signed with a Developer ID and notarized by Apple, so one downloaded in a browser runs without first removing its quarantine attribute with `xattr`. The first start needs an internet connection, for macOS to ask Apple about it.
+
 ## 0.5 (2026-12-06 – 2026-12-26)
 
 ### Added

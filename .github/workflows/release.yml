@@ -212,8 +212,160 @@ jobs:
               /plim --version'
           done
 
+  # Signs the Mac programs with the Developer ID and has Apple notarize them. This job can read the
+  # Apple secrets, so it checks out and builds nothing, never runs plim, and treats the archive from
+  # the build job as data: no dependency's code runs here. It runs on version tags and, as a
+  # practice run, when started by hand on the mac-signing branch.
+  sign-mac:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/mac-signing'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    environment: apple-signing
+    permissions: {}
+    env:
+      TARGET: ${{ matrix.target }}
+      TEAM_ID: Z4L484YXP3
+      IDENTIFIER: com.jukenzie.plim
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plim-${{ matrix.target }}
+          path: unsigned
+
+      # The folder name comes from the tag, as in the build job, not from the archive.
+      - name: Unpack
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="plim-${GITHUB_REF_NAME//\//-}-${TARGET}"
+          mkdir work
+          tar -xzf "unsigned/${stage}.tar.gz" -C work
+          if [ -L "work/$stage" ] || [ -L "work/$stage/plim" ] || [ ! -f "work/$stage/plim" ]; then
+            echo "::error::no program at $stage/plim in the archive"
+            exit 1
+          fi
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+
+      # The passwords go to `security -i` on stdin, so they are in no process's arguments.
+      - name: Sign
+        shell: bash
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${DEVELOPER_ID_P12:?is not set in the apple-signing environment}"
+          : "${DEVELOPER_ID_P12_PASSWORD:?is not set in the apple-signing environment}"
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          p12="$RUNNER_TEMP/developer-id.p12"
+          trap 'rm -f "$p12"; security delete-keychain "$keychain" 2>/dev/null || true' EXIT
+          security_stdin() { printf '%s\n' "$1" | security -i; }
+
+          (umask 077; printf '%s' "$DEVELOPER_ID_P12" | base64 --decode > "$p12")
+          keychain_password=$(openssl rand -hex 32)
+          security_stdin "create-keychain -p $keychain_password \"$keychain\""
+          security set-keychain-settings -lut 3600 "$keychain"
+          security_stdin "unlock-keychain -p $keychain_password \"$keychain\""
+          password=${DEVELOPER_ID_P12_PASSWORD//\\/\\\\}
+          password=${password//\"/\\\"}
+          security_stdin "import \"$p12\" -k \"$keychain\" -f pkcs12 -P \"$password\" -T /usr/bin/codesign"
+          security_stdin "set-key-partition-list -S apple-tool:,apple:,codesign: -s -k $keychain_password \"$keychain\"" >/dev/null
+          # codesign takes the certificate chain only from keychains on the search list.
+          security list-keychains -d user -s "$keychain" login.keychain-db
+
+          identity=$(security find-identity -p codesigning "$keychain" |
+            awk -v team="($TEAM_ID)\"" '/"Developer ID Application: / && index($0, team) && !n++ { print $2 }')
+          if [ -z "$identity" ]; then
+            echo "::error::DEVELOPER_ID_P12 holds no Developer ID Application identity of team $TEAM_ID"
+            exit 1
+          fi
+          codesign --force --sign "$identity" --keychain "$keychain" --options runtime --timestamp \
+            --identifier "$IDENTIFIER" "work/$STAGE/plim"
+
+      - name: Check the signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="work/$STAGE/plim"
+          fail() { echo "::error::$1"; exit 1; }
+          codesign --verify --strict --verbose=2 "$bin" || fail "the signature does not verify"
+          details=$(codesign --display --verbose=4 "$bin" 2>&1)
+          printf '%s\n' "$details"
+          grep -qx "Identifier=$IDENTIFIER" <<<"$details" || fail "the identifier is not $IDENTIFIER"
+          grep -qx "TeamIdentifier=$TEAM_ID" <<<"$details" || fail "the team is not $TEAM_ID"
+          grep -qE '^CodeDirectory .* flags=0x[0-9a-f]+\([^)]*runtime' <<<"$details" || fail "no hardened runtime"
+          grep -q '^Timestamp=' <<<"$details" || fail "no secure timestamp"
+          # Apple's own chain, and a certificate of the Developer ID Application kind.
+          codesign --verify --strict -R="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$TEAM_ID\"" "$bin" ||
+            fail "not signed with a Developer ID Application certificate"
+
+      # A lone program can't carry the ticket (stapling), so macOS asks Apple for it on first start.
+      # notarytool takes the key as a file; the key ID and issuer ID are only arguments, and neither
+      # one is of use without the key.
+      - name: Notarize
+        shell: bash
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          : "${NOTARY_KEY_P8:?is not set in the apple-signing environment}"
+          : "${NOTARY_KEY_ID:?is not set in the apple-signing environment}"
+          : "${NOTARY_ISSUER_ID:?is not set in the apple-signing environment}"
+          key="$RUNNER_TEMP/notary-key.p8"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$NOTARY_KEY_P8" > "$key")
+          auth=(--key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
+
+          ditto -c -k "work/$STAGE/plim" "$RUNNER_TEMP/plim.zip"
+          submission=$(xcrun notarytool submit "$RUNNER_TEMP/plim.zip" "${auth[@]}" --output-format json) ||
+            { echo "$submission"; exit 1; }
+          echo "$submission"
+          id=$(jq -er .id <<<"$submission")
+          # A rejection or a timeout is judged by the status below, after the log is printed.
+          xcrun notarytool wait "$id" "${auth[@]}" --timeout 30m || true
+          echo "Apple's log for submission $id:"
+          xcrun notarytool log "$id" "${auth[@]}" || echo "::warning::no log for submission $id"
+          info=$(xcrun notarytool info "$id" "${auth[@]}" --output-format json) || { echo "$info"; exit 1; }
+          status=$(jq -er .status <<<"$info")
+          if [ "$status" != Accepted ]; then
+            echo "::error::notarization status is $status, not Accepted"
+            exit 1
+          fi
+          echo "notarization status: $status"
+
+      - name: Package again
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir signed
+          COPYFILE_DISABLE=1 tar --no-xattrs -czf "signed/${STAGE}.tar.gz" -C work "$STAGE"
+          tar -tzvf "signed/${STAGE}.tar.gz"
+
+      - name: Replace the unsigned archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plim-${{ matrix.target }}
+          path: signed/plim-*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  # A skipped need would skip this job too, so the condition names each result. Signing must have
+  # succeeded on a tag; only a hand-started run that skips it goes on, with unsigned Mac archives.
   publish:
-    needs: [build, linux-check]
+    needs: [build, linux-check, sign-mac]
+    if: >-
+      !cancelled() &&
+      needs.build.result == 'success' &&
+      needs.linux-check.result == 'success' &&
+      (needs.sign-mac.result == 'success' ||
+      (needs.sign-mac.result == 'skipped' && !startsWith(github.ref, 'refs/tags/v')))
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Gapless playback: an album whose tracks run into each other plays without a break. The audio output stays open from one track to the next where it can; a track with another sample rate, for example, still opens it anew, with a short pause. The silence that AAC and Opus encoders add to a file is left out where the file says how much there is (not for Opus in Matroska or WebM), and no longer counts in the track's length and position.
+
 ### Changed
 
 - The prebuilt macOS binaries are signed with a Developer ID and notarized by Apple, so one downloaded in a browser runs without first removing its quarantine attribute with `xattr`. The first start needs an internet connection, for macOS to ask Apple about it.

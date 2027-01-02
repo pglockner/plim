@@ -13,7 +13,31 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Whether anything but Markdown changed. The jobs below build and test only then.
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      # A pull request is checked out as its merge into main, and it lands there as one squashed
+      # commit, so either way the change is the difference from the first parent. If there is
+      # nothing to compare with, everything runs.
+      - name: Look for changes other than Markdown
+        id: diff
+        run: |
+          code=true
+          if files=$(git diff --name-only --no-renames HEAD^1 HEAD) && [ -n "$files" ]; then
+            echo "$files"
+            grep -qv '\.md$' <<< "$files" || code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   msrv:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -29,6 +53,8 @@ jobs:
         run: cargo check --locked --all-targets --no-default-features
 
   lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -55,21 +81,31 @@ jobs:
         run: cargo test --locked --manifest-path target/package/plim-*/Cargo.toml --target-dir target
 
   test:
+    # main requires these three by name. A job skipped as a whole never reports the names of its
+    # matrix, so without code to test each still runs, on Linux, and skips its steps.
+    needs: changes
+    env:
+      CODE: ${{ needs.changes.outputs.code }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ needs.changes.outputs.code == 'true' && matrix.os || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v7
+        if: env.CODE == 'true'
       - name: Install Linux audio headers
-        if: runner.os == 'Linux'
+        if: env.CODE == 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libasound2-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
+        if: env.CODE == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: env.CODE == 'true'
       - name: Test (default features)
+        if: env.CODE == 'true'
         run: cargo test --locked
       - name: Test (no default features)
+        if: env.CODE == 'true'
         run: cargo test --locked --no-default-features

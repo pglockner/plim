@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Regenerates the tiny silent audio fixtures used by the `--info` tests (tests/info.rs).
-# Needs ffmpeg and metaflac. Every file is one second of digital silence.
+# Regenerates the tiny audio fixtures. Needs ffmpeg and metaflac.
+# The `--info` tests (tests/info.rs) use the one-second files of digital silence, the tests of
+# gapless playback (src/session.rs) the join-* files.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -37,5 +38,13 @@ ff $(silence 8000) -c:a pcm_u8 -map_metadata -1 -fflags +bitexact untagged.wav
 # A title carrying an escape sequence and a newline.
 ff $(silence 8000) -c:a flac -metadata artist="Fixture Band" \
   -metadata title=$'Evil\x1b]0;pwned\x07 Song\x1b[2J\nSecond line' crafted.flac
+# One 440 Hz tone of 24000 samples, cut after sample 11111: two files that belong together.
+tone=(-f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):s=48000:d=0.5")
+for codec in "mp3 libmp3lame 64k" "m4a aac 96k" "opus libopus 64k"; do
+  read -r ext encoder bitrate <<<"$codec"
+  args=(-c:a "$encoder" -b:a "$bitrate" -map_metadata -1 -fflags +bitexact -flags:a +bitexact)
+  ff "${tone[@]}" -af atrim=end_sample=11111 "${args[@]}" "join-1.$ext"
+  ff "${tone[@]}" -af atrim=start_sample=11111,asetpts=PTS-STARTPTS "${args[@]}" "join-2.$ext"
+done
 # ffmpeg pads flac metadata by 8 KiB; drop it.
 metaflac --remove --block-type=PADDING --dont-use-padding ./*.flac

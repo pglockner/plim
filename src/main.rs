@@ -2,8 +2,11 @@ mod audio;
 mod cli;
 mod cover;
 mod decoder;
+mod feeder;
 mod info;
 mod ipc;
+mod mp4;
+mod session;
 mod ui;
 mod view;
 
@@ -14,20 +17,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
+use cpal::Stream;
 use cpal::traits::StreamTrait;
-use rtrb::Producer;
 
-use crate::audio::{AudioOutput, AudioResampler, PlaybackState, remap_channels};
+use crate::audio::{Controls, open_output};
 use crate::cli::{Args, CoverMode, GraphicsMode, OutputVerbosity, Playlist, TopCommand};
 #[cfg(not(feature = "cover-window"))]
 use crate::cover::CoverArt;
 use crate::cover::terminal::TerminalGraphics;
-use crate::decoder::{DecodeEvent, TrackDecoder, clamp_seek_target};
 use crate::ipc::{IpcAction, IpcEnvelope, IpcResponse, IpcServer, SharedPlayerState};
+use crate::session::{OpenedTrack, Session, Track};
 use crate::ui::{Command, Screen, TerminalGuard};
 use crate::view::TrackHeader;
 
@@ -42,11 +45,6 @@ struct CoverWindowHandle;
 impl CoverWindowHandle {
     fn set_cover(&self, _title: String, _cover: Option<CoverArt>) {}
     fn set_title(&self, _title: String) {}
-}
-
-enum DecodeControl {
-    Seek(f64),
-    Stop,
 }
 
 enum TrackOutcome {
@@ -74,8 +72,9 @@ struct Player {
     cover_mode: CoverMode,
     terminal_graphics: TerminalGraphics,
     screen: Screen,
-    volume: u16,
-    muted: bool,
+    /// The window title as last set.
+    last_title: String,
+    controls: Arc<Controls>,
     cmd_rx: Receiver<Command>,
     ipc_rx: Receiver<IpcEnvelope>,
     shared_state: Arc<RwLock<SharedPlayerState>>,
@@ -212,8 +211,9 @@ fn run_player(
     cmd_rx: Receiver<Command>,
     window_handle: Option<CoverWindowHandle>,
 ) -> ExitCode {
+    let controls = Arc::new(Controls::new(opts.initial_volume));
     let shared_state = Arc::new(RwLock::new(SharedPlayerState::new(
-        opts.initial_volume,
+        Arc::clone(&controls),
         playlist.is_looping(),
         playlist.tracks().to_vec(),
     )));
@@ -308,8 +308,8 @@ fn run_player(
         cover_mode: opts.cover_mode,
         terminal_graphics,
         screen: Screen::new(opts.verbosity, opts.stdio_ipc),
-        volume: opts.initial_volume,
-        muted: false,
+        last_title: String::new(),
+        controls,
         cmd_rx,
         ipc_rx,
         shared_state,
@@ -334,7 +334,7 @@ fn run_player(
         track_count += 1;
 
         let start_at = pending_start.take();
-        match player.play_track(&path, &mut playlist, start_at) {
+        match player.play(&path, &mut playlist, start_at) {
             Ok(outcome) => {
                 any_played = true;
                 failures_in_a_row = 0;
@@ -400,645 +400,426 @@ fn sync_shared_queue(shared: &Arc<RwLock<SharedPlayerState>>, playlist: &Playlis
 }
 
 impl Player {
-    /// Play one track until it ends, or a key, an IPC request or a signal moves on.
-    fn play_track(
+    /// Play a track, and the ones behind it for as long as the output can stay open, until the
+    /// last of them ends, or a key, an IPC request or a signal moves on.
+    fn play(
         &mut self,
         path: &Path,
         playlist: &mut Playlist,
         start_secs: Option<f64>,
     ) -> Result<TrackOutcome, String> {
-        let mut decoder = TrackDecoder::open(path)?;
-        let track_info = decoder.info.clone();
+        let mut opened = OpenedTrack::open(path, playlist.index(), self.wants_cover())?;
+        let (stream, output, producer, clock) =
+            open_output(opened.decoder.info.sample_rate, Arc::clone(&self.controls))?;
 
-        let need_cover_now = self.cover_mode.shows_cover(self.screen.mode());
-        let mut cover_art = if need_cover_now {
-            cover::load_cover_art(path, track_info.embedded_cover.as_ref())
-        } else {
-            None
-        };
-        let mut cover_loaded = need_cover_now;
-
-        let (audio_stream, ao_info, state, producer) =
-            AudioOutput::open(track_info.sample_rate, self.volume)?.into_parts();
-        state.set_muted(self.muted);
-
-        // Handle initial --start seek before spawning the decode thread.
+        // Handle initial --start seek before anything is decoded.
         if let Some(start) = start_secs
             && start > 0.0
         {
-            match decoder.seek(start) {
-                Ok(actual) => state.set_position_secs(actual),
+            match opened.decoder.seek(start) {
+                Ok(actual) => clock.place_next(actual),
                 Err(err) => self
                     .screen
                     .warn(&format!("plim: start seek ignored ({err})")),
             }
         }
 
-        // Publish active track & audio device metadata to shared IPC state.
+        let mut session = Session::start(output, opened, producer, clock)?;
+        self.present(&mut session, playlist);
+        let outcome = self.play_session(&mut session, &stream, playlist);
+
+        drop(stream);
+        self.controls.set_paused(false);
         if let Ok(mut g) = self.shared_state.write() {
-            g.audio_backend = ao_info.host_name.clone();
-            g.audio_device = ao_info.device_name.clone();
-            g.path = path.to_string_lossy().into_owned();
-            g.title = track_info.tags.title.clone();
-            g.artist = track_info.tags.artist.clone();
-            g.album = track_info.tags.album.clone();
-            g.duration_secs = track_info.duration_secs;
-            g.track_index = playlist.index();
-            g.track_count = playlist.len();
-            g.queue_paths = playlist.tracks().to_vec();
-            g.playback = Some(Arc::clone(&state));
+            g.clock = None;
         }
+        let track = session.stop();
+        self.finish_track(&track);
+        Ok(outcome)
+    }
 
-        let initial_title = ui::format_titlebar(
-            path,
-            &track_info,
-            playlist.index(),
-            playlist.len(),
-            state.position_secs(),
-            track_info.duration_secs,
-            state.is_paused(),
-        );
-
-        let mut cover_displayed = match self.cover_mode {
-            CoverMode::Terminal if need_cover_now => cover_art
-                .as_ref()
-                .map(|art| cover::terminal::render_inline(art, self.terminal_graphics))
-                .unwrap_or(false),
-            CoverMode::Window => {
-                if let Some(handle) = &self.window {
-                    handle.set_cover(initial_title.clone(), cover_art.clone());
-                    cover_art.is_some()
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-
-        self.screen.header(&TrackHeader {
-            path,
-            info: &track_info,
-            index: playlist.index(),
-            total: playlist.len(),
-            cover: cover_art.as_ref(),
-            cover_displayed,
-            ao: &ao_info,
-        });
-
-        let resampler = AudioResampler::new(
-            track_info.sample_rate,
-            ao_info.sample_rate,
-            ao_info.channels,
-        )?;
-
-        let (ctrl_tx, ctrl_rx) = mpsc::channel::<DecodeControl>();
-        let decode_state = Arc::clone(&state);
-        let in_channels = track_info.channels;
-        let out_channels = ao_info.channels;
-
-        let decode_thread = thread::spawn(move || -> Option<String> {
-            decode_loop(
-                decoder,
-                resampler,
-                producer,
-                decode_state,
-                in_channels,
-                out_channels,
-                ctrl_rx,
-            )
-        });
-
-        self.screen.start_track(
-            ui::track_short_label(path, &track_info),
-            playlist.index(),
-            playlist.len(),
-        );
-        let mut last_title = String::new();
+    fn play_session(
+        &mut self,
+        session: &mut Session,
+        stream: &Stream,
+        playlist: &mut Playlist,
+    ) -> TrackOutcome {
         let mut was_foreground = self
             .terminal_guard
             .as_ref()
             .map(|g| g.is_foreground_active())
             .unwrap_or(false);
 
-        // Drain any stale keyboard commands queued right at a track boundary, except Quit.
-        let mut outcome = None;
+        // Drain any stale keyboard commands queued while the output was opened, except Quit.
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             if cmd == Command::Quit {
-                outcome = Some(TrackOutcome::Quit);
-                break;
+                return TrackOutcome::Quit;
             }
         }
 
-        if outcome.is_none() {
-            loop {
-                // A terminating signal, or a panic on any thread (such as the decoder), stops
-                // the player here so the terminal and the socket are restored on the way out.
-                if ui::pending_shutdown().is_some() {
-                    outcome = Some(TrackOutcome::Quit);
-                    break;
+        loop {
+            // A terminating signal, or a panic on any thread (such as the decoder), stops
+            // the player here so the terminal and the socket are restored on the way out.
+            if ui::pending_shutdown().is_some() {
+                return TrackOutcome::Quit;
+            }
+
+            if let Some(guard) = self.terminal_guard.as_mut() {
+                let fg = guard.sync_foreground();
+                if fg != was_foreground {
+                    self.fg_input_enabled.store(fg, Ordering::Release);
+                    if fg {
+                        self.screen.invalidate();
+                        self.last_title.clear();
+                    } else {
+                        self.screen.hide_help();
+                    }
+                    was_foreground = fg;
                 }
+            }
 
-                let is_fg = if let Some(guard) = self.terminal_guard.as_mut() {
-                    let fg = guard.sync_foreground();
-                    if fg != was_foreground {
-                        self.fg_input_enabled.store(fg, Ordering::Release);
-                        if fg {
-                            self.screen.invalidate();
-                            last_title.clear();
-                        } else {
-                            self.screen.hide_help();
-                        }
-                        was_foreground = fg;
+            // Process any incoming IPC control messages with low latency.
+            while let Ok(env) = self.ipc_rx.try_recv() {
+                if !env.notes.is_empty() {
+                    // End the live status line first so each note gets a row of its own.
+                    self.screen.finish();
+                    for note in &env.notes {
+                        self.screen.warn(note);
                     }
-                    fg
-                } else {
-                    false
-                };
-
-                let pos = state.position_secs();
-                let paused = state.is_paused();
-                self.screen.update(pos, track_info.duration_secs, paused);
-
-                let title = ui::format_titlebar(
-                    path,
-                    &track_info,
-                    playlist.index(),
-                    playlist.len(),
-                    pos,
-                    track_info.duration_secs,
-                    paused,
-                );
-                if title != last_title {
-                    if is_fg {
-                        self.screen.set_title(&title);
-                    }
-                    if let Some(handle) = &self.window {
-                        handle.set_title(title.clone());
-                    }
-                    last_title = title;
                 }
+                if let Some(outcome) = self.handle_ipc_action(env, session, playlist) {
+                    return outcome;
+                }
+            }
 
-                // Process any incoming IPC control messages with low latency.
-                while let Ok(env) = self.ipc_rx.try_recv() {
-                    if !env.notes.is_empty() {
-                        // End the live status line first so each note gets a row of its own.
+            self.follow_next(session, playlist);
+
+            let clock = &session.track.clock;
+            let (pos, paused) = (clock.position_secs(), self.controls.is_paused());
+            self.show_progress(&session.track, playlist, pos, paused);
+
+            if session.track.clock.is_finished() && session.withdraw_next() {
+                self.show_end(&session.track, playlist);
+                return TrackOutcome::Finished;
+            }
+            session.look_ahead(playlist, self.wants_cover());
+
+            match self.cmd_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(Command::TogglePause) => {
+                    self.controls.toggle_pause();
+                }
+                Ok(Command::Seek(delta)) => {
+                    self.seek(session, playlist, |pos| pos + delta);
+                }
+                Ok(Command::VolumeDelta(delta)) => {
+                    let new_vol = self.controls.adjust_volume(delta);
+                    self.screen.show_transient(format!("Volume: {new_vol}%"));
+                }
+                Ok(Command::ToggleMute) => {
+                    let now_muted = self.controls.toggle_mute();
+                    self.screen
+                        .show_transient(if now_muted { "Mute: yes" } else { "Mute: no" });
+                }
+                Ok(Command::CycleView) => {
+                    if self.screen.cycle_view().is_some() {
+                        self.show_header(session, playlist);
+                    }
+                }
+                Ok(Command::ToggleHelp) => {
+                    self.screen.toggle_help();
+                }
+                Ok(Command::Suspend) => {
+                    if let Some(guard) = self.terminal_guard.as_mut() {
                         self.screen.finish();
-                        for note in &env.notes {
-                            self.screen.warn(note);
-                        }
-                    }
-                    if let Some(ipc_outcome) = handle_ipc_action(
-                        env,
-                        playlist,
-                        &state,
-                        &ctrl_tx,
-                        &self.shared_state,
-                        &mut self.screen,
-                        track_info.duration_secs,
-                    ) {
-                        outcome = Some(ipc_outcome);
-                        break;
-                    }
-                }
-                if outcome.is_some() {
-                    break;
-                }
+                        guard.suspend();
+                        self.fg_input_enabled.store(false, Ordering::Release);
+                        // Pause the underlying OS audio stream before stopping the process
+                        // so CoreAudio/ALSA doesn't hit an xrun while suspended.
+                        let _ = stream.pause();
+                        ui::raise_sigtstp();
+                        let _ = stream.play();
 
-                if state.is_finished() {
-                    if let Some(dur) = track_info.duration_secs {
-                        self.screen.update(dur, Some(dur), false);
-                        let final_title = ui::format_titlebar(
-                            path,
-                            &track_info,
-                            playlist.index(),
-                            playlist.len(),
-                            dur,
-                            Some(dur),
-                            false,
-                        );
-                        if final_title != last_title {
-                            if is_fg {
-                                self.screen.set_title(&final_title);
-                            }
-                            if let Some(handle) = &self.window {
-                                handle.set_title(final_title);
-                            }
+                        let fg_now = guard.sync_foreground();
+                        self.fg_input_enabled.store(fg_now, Ordering::Release);
+                        was_foreground = fg_now;
+                        if fg_now {
+                            self.screen.invalidate();
+                            self.last_title.clear();
                         }
-                    }
-                    outcome = Some(TrackOutcome::Finished);
-                    break;
-                }
-
-                match self.cmd_rx.recv_timeout(Duration::from_millis(25)) {
-                    Ok(Command::TogglePause) => {
-                        state.toggle_pause();
-                    }
-                    Ok(Command::Seek(delta)) => {
-                        let target = clamp_seek_target(
-                            state.position_secs() + delta,
-                            track_info.duration_secs,
-                        );
-                        let _ = ctrl_tx.send(DecodeControl::Seek(target));
-                    }
-                    Ok(Command::VolumeDelta(delta)) => {
-                        let new_vol = state.adjust_volume(delta);
-                        self.screen.show_transient(format!("Volume: {new_vol}%"));
-                    }
-                    Ok(Command::ToggleMute) => {
-                        let now_muted = state.toggle_mute();
-                        self.screen.show_transient(if now_muted {
-                            "Mute: yes"
-                        } else {
-                            "Mute: no"
-                        });
-                    }
-                    Ok(Command::CycleView) => {
-                        if let Some(next_mode) = self.screen.cycle_view() {
-                            if self.cover_mode == CoverMode::Terminal
-                                && self.cover_mode.shows_cover(next_mode)
-                            {
-                                if !cover_loaded {
-                                    cover_art = cover::load_cover_art(
-                                        path,
-                                        track_info.embedded_cover.as_ref(),
-                                    );
-                                    cover_loaded = true;
-                                }
-                                cover_displayed = cover_art
-                                    .as_ref()
-                                    .map(|art| {
-                                        cover::terminal::render_inline(art, self.terminal_graphics)
-                                    })
-                                    .unwrap_or(false);
-                            }
-                            self.screen.header(&TrackHeader {
-                                path,
-                                info: &track_info,
-                                index: playlist.index(),
-                                total: playlist.len(),
-                                cover: cover_art.as_ref(),
-                                cover_displayed,
-                                ao: &ao_info,
-                            });
-                        }
-                    }
-                    Ok(Command::ToggleHelp) => {
-                        self.screen.toggle_help();
-                    }
-                    Ok(Command::Suspend) => {
-                        if let Some(guard) = self.terminal_guard.as_mut() {
-                            self.screen.finish();
-                            guard.suspend();
-                            self.fg_input_enabled.store(false, Ordering::Release);
-                            // Pause the underlying OS audio stream before stopping the process
-                            // so CoreAudio/ALSA doesn't hit an xrun while suspended.
-                            let _ = audio_stream.pause();
-                            ui::raise_sigtstp();
-                            let _ = audio_stream.play();
-
-                            let fg_now = guard.sync_foreground();
-                            self.fg_input_enabled.store(fg_now, Ordering::Release);
-                            was_foreground = fg_now;
-                            if fg_now {
-                                self.screen.invalidate();
-                                last_title.clear();
-                            }
-                        }
-                    }
-                    Ok(Command::Escape) => {
-                        if self.screen.is_help_visible() {
-                            self.screen.hide_help();
-                        } else {
-                            outcome = Some(TrackOutcome::Quit);
-                            break;
-                        }
-                    }
-                    Ok(Command::NextTrack) => {
-                        outcome = Some(TrackOutcome::Next);
-                        break;
-                    }
-                    Ok(Command::PrevTrack) => {
-                        outcome = Some(TrackOutcome::Prev);
-                        break;
-                    }
-                    Ok(Command::Quit) => {
-                        outcome = Some(TrackOutcome::Quit);
-                        break;
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => {
-                        outcome = Some(TrackOutcome::Quit);
-                        break;
                     }
                 }
+                Ok(Command::Escape) => {
+                    if self.screen.is_help_visible() {
+                        self.screen.hide_help();
+                    } else {
+                        return TrackOutcome::Quit;
+                    }
+                }
+                // Pressed as the next track began by itself: that is the one asked for.
+                Ok(Command::NextTrack) if session.next_is_heard() => {}
+                Ok(Command::NextTrack) => return TrackOutcome::Next,
+                Ok(Command::PrevTrack) => return TrackOutcome::Prev,
+                Ok(Command::Quit) => return TrackOutcome::Quit,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return TrackOutcome::Quit,
             }
         }
+    }
 
-        self.volume = state.volume();
-        self.muted = state.is_muted();
+    /// Change over to the next track once it is being heard.
+    fn follow_next(&mut self, session: &mut Session, playlist: &mut Playlist) {
+        if let Some(ended) = session.follow() {
+            self.show_end(&ended, playlist);
+            self.finish_track(&ended);
+            let _ = playlist.jump(session.track.index);
+            self.screen.track_divider();
+            self.present(session, playlist);
+        }
+    }
 
+    /// Seek to a place worked out from the current one. Returns the place.
+    fn seek(
+        &mut self,
+        session: &mut Session,
+        playlist: &mut Playlist,
+        target: impl Fn(f64) -> f64,
+    ) -> f64 {
+        // If the next track is already being heard, the seek applies to it.
+        if !session.withdraw_next() {
+            self.follow_next(session, playlist);
+        }
+        session.seek(target(session.track.clock.position_secs()))
+    }
+
+    fn wants_cover(&self) -> bool {
+        self.cover_mode.shows_cover(self.screen.mode())
+    }
+
+    /// Show a track that starts: to IPC clients, in the terminal and in the cover window.
+    fn present(&mut self, session: &mut Session, playlist: &Playlist) {
+        let (track, ao) = (&session.track, &session.output.info);
         if let Ok(mut g) = self.shared_state.write() {
-            g.fallback_volume = self.volume;
-            g.fallback_muted = self.muted;
-            g.playback = None;
+            g.audio_backend = ao.host_name.clone();
+            g.audio_device = ao.device_name.clone();
+            g.path = track.path.to_string_lossy().into_owned();
+            g.title = track.info.tags.title.clone();
+            g.artist = track.info.tags.artist.clone();
+            g.album = track.info.tags.album.clone();
+            g.duration_secs = track.info.duration_secs;
+            g.track_index = playlist.index();
+            g.track_count = playlist.len();
+            g.queue_paths = playlist.tracks().to_vec();
+            g.clock = Some(Arc::clone(&track.clock));
         }
 
-        let _ = ctrl_tx.send(DecodeControl::Stop);
-        let decode_error = decode_thread.join().ok().flatten();
-        drop(audio_stream);
+        if self.cover_mode == CoverMode::Window
+            && let Some(window) = self.window.clone()
+        {
+            let position = session.track.clock.position_secs();
+            let title = titlebar(&session.track, playlist, position, false);
+            window.set_cover(title, session.track.load_cover().cloned());
+        }
+        self.show_header(session, playlist);
+        self.screen.start_track(
+            ui::track_short_label(&session.track.path, &session.track.info),
+            playlist.index(),
+            playlist.len(),
+        );
+        self.last_title.clear();
+    }
+
+    /// The header in the current view, with the cover where that view shows it.
+    fn show_header(&mut self, session: &mut Session, playlist: &Playlist) {
+        let wants_cover = self.wants_cover();
+        let Session { track, output, .. } = session;
+        let cover = if wants_cover {
+            track.load_cover()
+        } else {
+            None
+        };
+        let cover_displayed = match self.cover_mode {
+            CoverMode::Terminal => {
+                cover.is_some_and(|art| cover::terminal::render_inline(art, self.terminal_graphics))
+            }
+            CoverMode::Window => self.window.is_some() && cover.is_some(),
+            CoverMode::None => false,
+        };
+        self.screen.header(&TrackHeader {
+            path: &track.path,
+            info: &track.info,
+            index: playlist.index(),
+            total: playlist.len(),
+            cover: track.cover.as_ref().and_then(Option::as_ref),
+            cover_displayed,
+            ao: &output.info,
+        });
+    }
+
+    /// Bring the progress line and the window title up to date.
+    fn show_progress(&mut self, track: &Track, playlist: &Playlist, pos: f64, paused: bool) {
+        self.screen.update(pos, track.info.duration_secs, paused);
+        let title = titlebar(track, playlist, pos, paused);
+        if title != self.last_title {
+            let guard = self.terminal_guard.as_ref();
+            if guard.is_some_and(TerminalGuard::is_foreground_active) {
+                self.screen.set_title(&title);
+            }
+            if let Some(handle) = &self.window {
+                handle.set_title(title.clone());
+            }
+            self.last_title = title;
+        }
+    }
+
+    /// A track that has been heard to its end is shown there, one that broke off where it did.
+    fn show_end(&mut self, track: &Track, playlist: &Playlist) {
+        let heard = track.clock.position_secs();
+        if let Some(dur) = track.info.duration_secs {
+            let broke_off = track.clock.error().is_some() || dur - heard > 1.0;
+            let end = if broke_off { heard } else { dur };
+            self.show_progress(track, playlist, end, false);
+        }
+    }
+
+    /// End a track's output, with what went wrong in it.
+    fn finish_track(&mut self, track: &Track) {
         self.screen.finish();
-        if let Some(err) = decode_error {
+        if let Some(err) = track.clock.error() {
             self.screen.warn(&format!(
                 "plim: '{}' stopped early: {err}",
-                ui::file_name(path)
+                ui::file_name(&track.path)
             ));
         }
-
-        Ok(outcome.unwrap_or(TrackOutcome::Quit))
     }
-}
 
-fn handle_ipc_action(
-    env: IpcEnvelope,
-    playlist: &mut Playlist,
-    state: &Arc<PlaybackState>,
-    ctrl_tx: &Sender<DecodeControl>,
-    shared_state: &Arc<RwLock<SharedPlayerState>>,
-    screen: &mut Screen,
-    duration_secs: Option<f64>,
-) -> Option<TrackOutcome> {
-    let snapshot_resp = |shared: &Arc<RwLock<SharedPlayerState>>| match shared.read() {
-        Ok(g) => IpcResponse::ok_status(g.snapshot()),
-        Err(_) => IpcResponse::err("player state unavailable"),
-    };
+    fn handle_ipc_action(
+        &mut self,
+        env: IpcEnvelope,
+        session: &mut Session,
+        playlist: &mut Playlist,
+    ) -> Option<TrackOutcome> {
+        let snapshot_resp = |shared: &Arc<RwLock<SharedPlayerState>>| match shared.read() {
+            Ok(g) => IpcResponse::ok_status(g.snapshot()),
+            Err(_) => IpcResponse::err("player state unavailable"),
+        };
 
-    match env.action {
-        IpcAction::Pause => {
-            state.set_paused(true);
-            let _ = env.reply.send(snapshot_resp(shared_state));
-            None
-        }
-        IpcAction::Resume => {
-            state.set_paused(false);
-            let _ = env.reply.send(snapshot_resp(shared_state));
-            None
-        }
-        IpcAction::TogglePause => {
-            state.toggle_pause();
-            let _ = env.reply.send(snapshot_resp(shared_state));
-            None
-        }
-        IpcAction::SeekDelta(delta) => {
-            let target = clamp_seek_target(state.position_secs() + delta, duration_secs);
-            let _ = ctrl_tx.send(DecodeControl::Seek(target));
-            let _ = env
-                .reply
-                .send(IpcResponse::ok_message(format!("seeking to {target:.2}s")));
-            None
-        }
-        IpcAction::SeekAbsolute(pos) => {
-            let target = clamp_seek_target(pos, duration_secs);
-            let _ = ctrl_tx.send(DecodeControl::Seek(target));
-            let _ = env
-                .reply
-                .send(IpcResponse::ok_message(format!("seeking to {target:.2}s")));
-            None
-        }
-        IpcAction::SetVolume(vol) => {
-            let new_vol = state.set_volume(vol);
-            screen.show_transient(format!("Volume: {new_vol}%"));
-            let _ = env.reply.send(snapshot_resp(shared_state));
-            None
-        }
-        IpcAction::VolumeDelta(delta) => {
-            let new_vol = state.adjust_volume(delta);
-            screen.show_transient(format!("Volume: {new_vol}%"));
-            let _ = env.reply.send(snapshot_resp(shared_state));
-            None
-        }
-        IpcAction::SetMute(opt) => {
-            let now_muted = match opt {
-                Some(m) => {
-                    state.set_muted(m);
-                    m
-                }
-                None => state.toggle_mute(),
-            };
-            screen.show_transient(if now_muted { "Mute: yes" } else { "Mute: no" });
-            let _ = env.reply.send(snapshot_resp(shared_state));
-            None
-        }
-        IpcAction::NextTrack => {
-            let _ = env.reply.send(IpcResponse::ok_message("next"));
-            Some(TrackOutcome::Next)
-        }
-        IpcAction::PrevTrack => {
-            let _ = env.reply.send(IpcResponse::ok_message("prev"));
-            Some(TrackOutcome::Prev)
-        }
-        IpcAction::Jump(idx) => {
-            if idx >= playlist.len() {
-                let _ = env.reply.send(IpcResponse::err(format!(
-                    "track index {idx} out of range (queue length is {})",
-                    playlist.len()
-                )));
+        match env.action {
+            IpcAction::Pause => {
+                self.controls.set_paused(true);
+                let _ = env.reply.send(snapshot_resp(&self.shared_state));
                 None
-            } else {
+            }
+            IpcAction::Resume => {
+                self.controls.set_paused(false);
+                let _ = env.reply.send(snapshot_resp(&self.shared_state));
+                None
+            }
+            IpcAction::TogglePause => {
+                self.controls.toggle_pause();
+                let _ = env.reply.send(snapshot_resp(&self.shared_state));
+                None
+            }
+            IpcAction::SeekDelta(delta) => {
+                let target = self.seek(session, playlist, |pos| pos + delta);
                 let _ = env
                     .reply
-                    .send(IpcResponse::ok_message(format!("jumping to track {idx}")));
-                Some(TrackOutcome::Jump(idx))
+                    .send(IpcResponse::ok_message(format!("seeking to {target:.2}s")));
+                None
             }
-        }
-        IpcAction::Append(new_tracks) => {
-            playlist.append(new_tracks);
-            sync_shared_queue(shared_state, playlist);
-            screen.set_total_tracks(playlist.len());
-            let resp = match shared_state.read() {
-                Ok(g) => IpcResponse::ok_queue(g.queue_entries(), g.track_index, g.track_count),
-                Err(_) => IpcResponse::ok_message("appended"),
-            };
-            let _ = env.reply.send(resp);
-            None
-        }
-        IpcAction::Load(new_tracks) => {
-            let count = new_tracks.len();
-            let _ = env
-                .reply
-                .send(IpcResponse::ok_message(format!("loaded {count} track(s)")));
-            Some(TrackOutcome::Load(new_tracks))
-        }
-        IpcAction::Stop => {
-            let _ = env.reply.send(IpcResponse::ok_message("stopping"));
-            Some(TrackOutcome::Quit)
+            IpcAction::SeekAbsolute(pos) => {
+                let target = self.seek(session, playlist, |_| pos);
+                let _ = env
+                    .reply
+                    .send(IpcResponse::ok_message(format!("seeking to {target:.2}s")));
+                None
+            }
+            IpcAction::SetVolume(vol) => {
+                let new_vol = self.controls.set_volume(vol);
+                self.screen.show_transient(format!("Volume: {new_vol}%"));
+                let _ = env.reply.send(snapshot_resp(&self.shared_state));
+                None
+            }
+            IpcAction::VolumeDelta(delta) => {
+                let new_vol = self.controls.adjust_volume(delta);
+                self.screen.show_transient(format!("Volume: {new_vol}%"));
+                let _ = env.reply.send(snapshot_resp(&self.shared_state));
+                None
+            }
+            IpcAction::SetMute(opt) => {
+                let now_muted = match opt {
+                    Some(m) => {
+                        self.controls.set_muted(m);
+                        m
+                    }
+                    None => self.controls.toggle_mute(),
+                };
+                self.screen
+                    .show_transient(if now_muted { "Mute: yes" } else { "Mute: no" });
+                let _ = env.reply.send(snapshot_resp(&self.shared_state));
+                None
+            }
+            IpcAction::NextTrack => {
+                let _ = env.reply.send(IpcResponse::ok_message("next"));
+                // Asked as the next track began by itself: that is the one asked for.
+                (!session.next_is_heard()).then_some(TrackOutcome::Next)
+            }
+            IpcAction::PrevTrack => {
+                let _ = env.reply.send(IpcResponse::ok_message("prev"));
+                Some(TrackOutcome::Prev)
+            }
+            IpcAction::Jump(idx) => {
+                if idx >= playlist.len() {
+                    let _ = env.reply.send(IpcResponse::err(format!(
+                        "track index {idx} out of range (queue length is {})",
+                        playlist.len()
+                    )));
+                    None
+                } else {
+                    let _ = env
+                        .reply
+                        .send(IpcResponse::ok_message(format!("jumping to track {idx}")));
+                    Some(TrackOutcome::Jump(idx))
+                }
+            }
+            IpcAction::Append(new_tracks) => {
+                let next = playlist.peek_next().map(|(index, _)| index);
+                playlist.append(new_tracks);
+                // At the end of a queue that loops, another track is next from now on.
+                if playlist.peek_next().map(|(index, _)| index) != next && !session.replace_next() {
+                    self.follow_next(session, playlist);
+                }
+                sync_shared_queue(&self.shared_state, playlist);
+                self.screen.set_total_tracks(playlist.len());
+                let resp = match self.shared_state.read() {
+                    Ok(g) => IpcResponse::ok_queue(g.queue_entries(), g.track_index, g.track_count),
+                    Err(_) => IpcResponse::ok_message("appended"),
+                };
+                let _ = env.reply.send(resp);
+                None
+            }
+            IpcAction::Load(new_tracks) => {
+                let count = new_tracks.len();
+                let _ = env
+                    .reply
+                    .send(IpcResponse::ok_message(format!("loaded {count} track(s)")));
+                Some(TrackOutcome::Load(new_tracks))
+            }
+            IpcAction::Stop => {
+                let _ = env.reply.send(IpcResponse::ok_message("stopping"));
+                Some(TrackOutcome::Quit)
+            }
         }
     }
 }
 
-fn decode_loop(
-    mut decoder: TrackDecoder,
-    mut resampler: AudioResampler,
-    mut producer: Producer<f32>,
-    state: Arc<PlaybackState>,
-    in_channels: usize,
-    out_channels: usize,
-    ctrl_rx: Receiver<DecodeControl>,
-) -> Option<String> {
-    let mut decoded_buf = Vec::with_capacity(8192);
-    let mut mapped_buf = Vec::with_capacity(8192);
-    let mut resampled_buf = Vec::with_capacity(8192);
-    let mut eof = false;
-    // The error that ended decoding early, reported once the track is over.
-    let mut error = None;
-
-    loop {
-        if let Some(action) = drain_control(&ctrl_rx) {
-            match action {
-                DecodeControl::Stop => break,
-                DecodeControl::Seek(target) => {
-                    perform_seek(&mut decoder, &mut resampler, &state, target);
-                    eof = false;
-                    continue;
-                }
-            }
-        }
-
-        if eof {
-            match ctrl_rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(DecodeControl::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(DecodeControl::Seek(target)) => {
-                    perform_seek(&mut decoder, &mut resampler, &state, target);
-                    eof = false;
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-            continue;
-        }
-
-        if producer.slots() < out_channels * 1024 {
-            match ctrl_rx.recv_timeout(Duration::from_millis(5)) {
-                Ok(DecodeControl::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(DecodeControl::Seek(target)) => {
-                    perform_seek(&mut decoder, &mut resampler, &state, target);
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-            continue;
-        }
-
-        match decoder.decode_next(&mut decoded_buf) {
-            Ok(DecodeEvent::Samples { .. }) => {
-                remap_channels(&decoded_buf, in_channels, out_channels, &mut mapped_buf);
-                if let Err(err) = resampler.process(&mapped_buf, &mut resampled_buf) {
-                    error = Some(err);
-                    state.signal_eof();
-                    eof = true;
-                    continue;
-                }
-                if !push_samples(
-                    &mut producer,
-                    &resampled_buf,
-                    &ctrl_rx,
-                    &mut decoder,
-                    &mut resampler,
-                    &state,
-                ) {
-                    break;
-                }
-            }
-            Ok(DecodeEvent::Eof) => {
-                if resampler.flush(&mut resampled_buf).is_ok()
-                    && !resampled_buf.is_empty()
-                    && !push_samples(
-                        &mut producer,
-                        &resampled_buf,
-                        &ctrl_rx,
-                        &mut decoder,
-                        &mut resampler,
-                        &state,
-                    )
-                {
-                    break;
-                }
-                state.signal_eof();
-                eof = true;
-            }
-            Err(err) => {
-                error = Some(err);
-                state.signal_eof();
-                eof = true;
-            }
-        }
-    }
-    error
-}
-
-fn drain_control(ctrl_rx: &Receiver<DecodeControl>) -> Option<DecodeControl> {
-    let mut latest = None;
-    while let Ok(msg) = ctrl_rx.try_recv() {
-        match msg {
-            DecodeControl::Stop => return Some(DecodeControl::Stop),
-            DecodeControl::Seek(t) => latest = Some(DecodeControl::Seek(t)),
-        }
-    }
-    latest
-}
-
-fn perform_seek(
-    decoder: &mut TrackDecoder,
-    resampler: &mut AudioResampler,
-    state: &PlaybackState,
-    target_secs: f64,
-) {
-    state.request_flush();
-    let deadline = Instant::now() + Duration::from_millis(60);
-    while state.is_flush_pending() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(2));
-    }
-
-    if let Ok(actual) = decoder.seek(target_secs) {
-        resampler.reset();
-        state.set_position_secs(actual);
-    }
-}
-
-fn push_samples(
-    producer: &mut Producer<f32>,
-    samples: &[f32],
-    ctrl_rx: &Receiver<DecodeControl>,
-    decoder: &mut TrackDecoder,
-    resampler: &mut AudioResampler,
-    state: &PlaybackState,
-) -> bool {
-    let mut offset = 0usize;
-    while offset < samples.len() {
-        if let Some(action) = drain_control(ctrl_rx) {
-            match action {
-                DecodeControl::Stop => return false,
-                DecodeControl::Seek(target) => {
-                    perform_seek(decoder, resampler, state, target);
-                    return true;
-                }
-            }
-        }
-
-        let avail = producer.slots();
-        if avail == 0 {
-            thread::sleep(Duration::from_millis(2));
-            continue;
-        }
-
-        let to_write = avail.min(samples.len() - offset);
-        if let Ok(mut chunk) = producer.write_chunk(to_write) {
-            let (first, second) = chunk.as_mut_slices();
-            let first_len = first.len();
-            first.copy_from_slice(&samples[offset..offset + first_len]);
-            if !second.is_empty() {
-                second.copy_from_slice(&samples[offset + first_len..offset + to_write]);
-            }
-            chunk.commit_all();
-            offset += to_write;
-        }
-    }
-    true
+fn titlebar(track: &Track, playlist: &Playlist, pos: f64, paused: bool) -> String {
+    ui::format_titlebar(
+        &track.path,
+        &track.info,
+        playlist.index(),
+        playlist.len(),
+        pos,
+        track.info.duration_secs,
+        paused,
+    )
 }

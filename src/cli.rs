@@ -659,18 +659,21 @@ impl Playlist {
 
     /// Advance to the next track. Returns `true` if a track is selected, `false` if playback ended.
     pub fn advance_next(&mut self) -> bool {
-        if self.tracks.is_empty() {
-            return false;
+        let next = self.peek_next().map(|(index, _)| index);
+        if let Some(index) = next {
+            self.index = index;
         }
-        if self.index + 1 < self.tracks.len() {
-            self.index += 1;
-            true
-        } else if self.loop_playlist {
-            self.index = 0;
-            true
-        } else {
-            false
-        }
+        next.is_some()
+    }
+
+    /// The track that plays after the current one, and its index.
+    pub fn peek_next(&self) -> Option<(usize, &Path)> {
+        let index = match self.index + 1 {
+            next if next < self.tracks.len() => next,
+            _ if self.loop_playlist => 0,
+            _ => return None,
+        };
+        Some((index, self.tracks.get(index)?))
     }
 
     /// Move to the previous track. If at track 0 without looping, stays on track 0 (restarts it).

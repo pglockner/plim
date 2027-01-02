@@ -56,6 +56,14 @@ The [`plim-bin`](https://aur.archlinux.org/packages/plim-bin) package is maintai
 yay -S plim-bin
 ```
 
+### winget (Windows)
+
+```powershell
+winget install plim
+```
+
+Windows may block plim on PCs with Smart App Control turned on, because it isn't signed yet. The same goes for the prebuilt Windows binary below.
+
 ### Prebuilt binaries
 
 Download a release archive for macOS (Apple Silicon / Intel), Linux (`x86_64` / `aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/pglockner/plim/releases).

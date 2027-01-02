@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::PlaybackState;
+use crate::audio::{Controls, TrackClock};
 use crate::cli::{CtlAction, CtlArgs, MuteArg, SeekSpec, VolumeSpec};
 
 const MAX_JSON_LINE_BYTES: usize = 64 * 1024;
@@ -214,13 +214,13 @@ pub struct SharedPlayerState {
     pub track_count: usize,
     pub loop_playback: bool,
     pub queue_paths: Vec<PathBuf>,
-    pub playback: Option<Arc<PlaybackState>>,
-    pub fallback_volume: u16,
-    pub fallback_muted: bool,
+    pub controls: Arc<Controls>,
+    /// The current track's, while one is playing.
+    pub clock: Option<Arc<TrackClock>>,
 }
 
 impl SharedPlayerState {
-    pub fn new(initial_volume: u16, loop_playback: bool, queue_paths: Vec<PathBuf>) -> Self {
+    pub fn new(controls: Arc<Controls>, loop_playback: bool, queue_paths: Vec<PathBuf>) -> Self {
         let track_count = queue_paths.len();
         Self {
             pid: std::process::id(),
@@ -237,23 +237,16 @@ impl SharedPlayerState {
             track_count,
             loop_playback,
             queue_paths,
-            playback: None,
-            fallback_volume: initial_volume,
-            fallback_muted: false,
+            controls,
+            clock: None,
         }
     }
 
     pub fn snapshot(&self) -> StatusSnapshot {
-        let (pos, paused, muted, volume) = match &self.playback {
-            Some(pb) => (
-                pb.position_secs(),
-                pb.is_paused(),
-                pb.is_muted(),
-                pb.volume(),
-            ),
-            None => (0.0, false, self.fallback_muted, self.fallback_volume),
-        };
-
+        let pos = self
+            .clock
+            .as_ref()
+            .map_or(0.0, |clock| clock.position_secs());
         let (clamped_pos, percent) = crate::ui::progress(pos, self.duration_secs);
 
         StatusSnapshot {
@@ -269,9 +262,9 @@ impl SharedPlayerState {
             position_secs: (clamped_pos * 1000.0).round() / 1000.0,
             duration_secs: self.duration_secs.map(|d| (d * 1000.0).round() / 1000.0),
             percent,
-            paused,
-            muted,
-            volume,
+            paused: self.controls.is_paused(),
+            muted: self.controls.is_muted(),
+            volume: self.controls.volume(),
             track_index: self.track_index,
             track_count: self.track_count,
             loop_playback: self.loop_playback,
@@ -1072,7 +1065,7 @@ mod tests {
     #[test]
     fn json_request_status_and_queue_roundtrip() {
         let shared = Arc::new(RwLock::new(SharedPlayerState::new(
-            85,
+            Arc::new(Controls::new(85)),
             true,
             vec![
                 PathBuf::from("/music/a.flac"),
@@ -1119,7 +1112,11 @@ mod tests {
         input.extend(b"\xff\xfe\n");
         input.extend(b"{\"cmd\":\"status\"}\n");
 
-        let shared = Arc::new(RwLock::new(SharedPlayerState::new(100, false, vec![])));
+        let shared = Arc::new(RwLock::new(SharedPlayerState::new(
+            Arc::new(Controls::new(100)),
+            false,
+            vec![],
+        )));
         let (tx, rx) = mpsc::channel();
         let mut output = Vec::new();
         let stop = AtomicBool::new(false);
@@ -1156,7 +1153,7 @@ mod tests {
     #[cfg(unix)]
     fn test_shared_state() -> Arc<RwLock<SharedPlayerState>> {
         Arc::new(RwLock::new(SharedPlayerState::new(
-            100,
+            Arc::new(Controls::new(100)),
             false,
             vec![PathBuf::from("test.wav")],
         )))

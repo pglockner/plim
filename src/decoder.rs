@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -7,14 +8,20 @@ use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::formats::{
+    FormatId, FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackType,
+    well_known as formats,
+};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{
-    MetadataContainer, MetadataOptions, MetadataRevision, StandardTag, StandardVisualKey, Visual,
-    well_known as meta_well_known,
+    MetadataContainer, MetadataOptions, MetadataRevision, RawValue, StandardTag, StandardVisualKey,
+    Visual, well_known as meta_well_known,
 };
-use symphonia::core::units::{Time, TimeBase, Timestamp};
+use symphonia::core::packet::Packet;
+use symphonia::core::units::{Duration, Time, TimeBase, Timestamp};
 use symphonia_opus::OpusDecoder;
+
+use crate::mp4;
 
 /// Highest sample rate accepted from a file header (768 kHz covers every real format).
 const MAX_SAMPLE_RATE: u32 = 768_000;
@@ -99,11 +106,91 @@ pub enum DecodeEvent {
     Eof,
 }
 
+/// The part of a track that is music, in samples on the time line of its packets. What an encoder
+/// added before and after it is not played, and the track's own time starts where it starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Audible {
+    start: i64,
+    end: Option<i64>,
+    /// Only the packets that the reader says go beyond the end are cut there. In an Ogg file, which
+    /// can be several put together, the end may be another one's.
+    marked: bool,
+}
+
+impl Audible {
+    /// Read from what the file says about itself, or `None` when there is nothing to trim here:
+    /// the file doesn't say, or the codec's decoder trims by itself (MP3, Vorbis).
+    fn of(path: &Path, format: FormatId, track: &Track, tags: &[MetadataRevision]) -> Option<Self> {
+        let params = track.codec_params.as_ref()?.audio()?;
+        let time_base = track.time_base?;
+        if time_base.numer.get() != 1 || Some(time_base.denom.get()) != params.sample_rate {
+            return None;
+        }
+        let stored = track.num_frames.filter(|&n| n > 0);
+        let marked = format == formats::FORMAT_ID_OGG;
+        let (start, end) = match (format, params.codec) {
+            // The last page of an Ogg stream says where the music ends, the header how much comes
+            // before it.
+            (formats::FORMAT_ID_OGG, well_known::CODEC_ID_OPUS) => {
+                let start = track.start_ts.get().max(0);
+                (start.checked_add(track.delay.unwrap_or(0).into())?, stored)
+            }
+            (formats::FORMAT_ID_CAF, _) if track.delay.or(track.padding).is_some() => (0, stored),
+            (formats::FORMAT_ID_ISOMP4, _) => {
+                // A fragmented file doesn't say how much it stores.
+                let total = stored.unwrap_or(i64::MAX as u64);
+                let span = itunes_gap_tag(tags)
+                    .and_then(|tag| mp4::itunes_span(tag, total))
+                    .or_else(|| mp4::edit_span(&mut File::open(path).ok()?, track.id, total))?;
+                let end = (span.end < i64::MAX as u64).then_some(span.end);
+                (i64::try_from(span.start).ok()?, end)
+            }
+            _ => return None,
+        };
+        // An end beyond all numbers is how Ogg writes that it is not known.
+        let end = end.map(i64::try_from).transpose().ok()?;
+        end.is_none_or(|end| start < end)
+            .then_some(Self { start, end, marked })
+    }
+
+    fn length(&self) -> Option<i64> {
+        self.end.map(|end| end - self.start)
+    }
+
+    /// Which of a packet's decoded samples are music.
+    fn part_of(&self, packet: &Packet, frames: usize) -> Range<usize> {
+        let end = self
+            .end
+            .filter(|_| !self.marked || packet.trim_end > Duration::ZERO);
+        let within = |at: i64| {
+            let ahead = at.saturating_sub(packet.pts.get());
+            usize::try_from(ahead).map_or(0, |n| n.min(frames))
+        };
+        within(self.start)..end.map_or(frames, within)
+    }
+
+    /// No more music comes from this packet on.
+    fn is_over(&self, packet: &Packet) -> bool {
+        !self.marked && self.end.is_some_and(|end| packet.pts.get() >= end)
+    }
+}
+
+/// iTunes' note on what its encoder added, found in the files of most Apple software.
+fn itunes_gap_tag(revisions: &[MetadataRevision]) -> Option<&str> {
+    let mut tags = revisions.iter().flat_map(|rev| &rev.media.tags);
+    let tag = tags.find(|tag| tag.raw.key.ends_with(":iTunSMPB"))?;
+    match &tag.raw.value {
+        RawValue::String(text) => Some(text),
+        _ => None,
+    }
+}
+
 pub struct TrackDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
     time_base: Option<TimeBase>,
+    audible: Option<Audible>,
     pub info: TrackInfo,
 }
 
@@ -132,6 +219,7 @@ impl TrackDecoder {
         let track_id = track.id;
         let time_base = track.time_base;
         let num_frames = track.num_frames;
+        let track = track.clone();
 
         let codec_params = track
             .codec_params
@@ -191,6 +279,12 @@ impl TrackDecoder {
 
         let codec_name = codec_display_name(codec_params.codec);
 
+        let audible = Audible::of(path, format.format_info().format, &track, &revisions);
+        let num_frames = match audible.as_ref().and_then(Audible::length) {
+            Some(length) => u64::try_from(length).ok(),
+            None => num_frames,
+        };
+
         let duration_secs = match (num_frames, time_base) {
             (Some(frames), Some(tb)) => Timestamp::try_from(frames)
                 .ok()
@@ -238,6 +332,7 @@ impl TrackDecoder {
             decoder,
             track_id,
             time_base,
+            audible,
             info,
         })
     }
@@ -256,6 +351,8 @@ impl TrackDecoder {
                     return Ok(DecodeEvent::Eof);
                 }
                 Err(SymphoniaError::ResetRequired) => {
+                    // Another stream follows in the same file, and begins and ends elsewhere.
+                    self.audible = None;
                     self.decoder.reset();
                     continue;
                 }
@@ -269,15 +366,26 @@ impl TrackDecoder {
             let pts = packet.pts;
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
-                    if decoded.frames() == 0 {
+                    let frames = decoded.frames();
+                    if frames == 0 {
                         continue;
                     }
                     decoded.copy_to_vec_interleaved(out);
-                    let timestamp_secs = self
-                        .time_base
-                        .and_then(|tb| tb.calc_time(pts))
-                        .map(|t| t.as_secs_f64())
-                        .unwrap_or(0.0);
+                    let mut first = pts;
+                    if let Some(audible) = &self.audible {
+                        if audible.is_over(&packet) {
+                            return Ok(DecodeEvent::Eof);
+                        }
+                        let part = audible.part_of(&packet, frames);
+                        if part.is_empty() {
+                            continue;
+                        }
+                        let channels = out.len() / frames;
+                        out.truncate(part.end * channels);
+                        out.drain(..part.start * channels);
+                        first = Timestamp::new(pts.get().saturating_add(part.start as i64));
+                    }
+                    let timestamp_secs = self.track_time(first).unwrap_or(0.0);
                     return Ok(DecodeEvent::Samples { timestamp_secs });
                 }
                 Err(SymphoniaError::DecodeError(_)) => {
@@ -296,7 +404,7 @@ impl TrackDecoder {
     /// Seek to an absolute timestamp in seconds, returning the actual landed timestamp.
     pub fn seek(&mut self, target_secs: f64) -> Result<f64, String> {
         let clamped = clamp_seek_target(target_secs, self.info.duration_secs);
-        let time = Time::try_from_secs_f64(clamped)
+        let time = Time::try_from_secs_f64(clamped + self.start_secs())
             .ok_or_else(|| format!("invalid seek timestamp: {clamped}"))?;
 
         let seeked = self
@@ -312,13 +420,19 @@ impl TrackDecoder {
 
         self.decoder.reset();
 
-        let actual_secs = self
-            .time_base
-            .and_then(|tb| tb.calc_time(seeked.actual_ts))
-            .map(|t| t.as_secs_f64())
-            .unwrap_or(clamped);
+        Ok(self.track_time(seeked.actual_ts).unwrap_or(clamped))
+    }
 
-        Ok(actual_secs)
+    /// Where the music starts on the time line of the packets.
+    fn start_secs(&self) -> f64 {
+        let start = self.audible.map_or(0, |audible| audible.start);
+        start as f64 / f64::from(self.info.sample_rate)
+    }
+
+    /// A packet's time in seconds from where the music starts.
+    fn track_time(&self, ts: Timestamp) -> Option<f64> {
+        let time = self.time_base?.calc_time(ts)?;
+        Some((time.as_secs_f64() - self.start_secs()).max(0.0))
     }
 }
 
@@ -582,6 +696,70 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_path);
         let err = result.err().expect("a 4 GHz header must be refused");
         assert!(err.contains("sample rate"), "unexpected error: {err}");
+    }
+
+    /// Put a page of an Ogg file's checksum right.
+    fn seal(page: &mut [u8]) {
+        page[22..26].fill(0);
+        let crc = page.iter().fold(0u32, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte) << 24, |crc, _| {
+                (crc << 1) ^ if crc >> 31 == 1 { 0x04C1_1DB7 } else { 0 }
+            })
+        });
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn an_opus_file_that_says_nonsense_is_played_as_it_is() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        if !fixtures.exists() {
+            return; // the crate as packaged for crates.io carries no fixtures
+        }
+        // Each is a page for the header, one for the tags and one for all of the audio.
+        const AUDIO: usize = 121;
+        let [one, two] = [1, 2].map(|i| fixtures.join(format!("join-{i}.opus")));
+        let [one, two] = [one, two].map(|path| std::fs::read(path).unwrap());
+        let played = |name: &str, file: &[u8]| {
+            let name = format!("plim_test_{}_{name}.opus", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, file).unwrap();
+            let mut decoder = TrackDecoder::open(&path).unwrap();
+            let (mut samples, mut frames) = (Vec::new(), 0);
+            while let DecodeEvent::Samples { .. } = decoder.decode_next(&mut samples).unwrap() {
+                frames += samples.len();
+            }
+            let _ = std::fs::remove_file(&path);
+            frames
+        };
+        assert_eq!(played("whole", &one), 11_111);
+
+        // The end is not known.
+        let mut file = one.clone();
+        file[AUDIO + 6..AUDIO + 14].fill(0xFF);
+        seal(&mut file[AUDIO..]);
+        assert_eq!(played("unknown", &file), 12 * 960);
+
+        // One file behind another, as `cat` puts them, the longer one last or first.
+        assert_eq!(
+            played("chain", &[&one[..], &two].concat()),
+            11_111 + 14 * 960
+        );
+        assert_eq!(
+            played("chain2", &[&two[..], &one].concat()),
+            12_889 + 12 * 960
+        );
+
+        // The start lies beyond all numbers: two pages that end there, and the most to leave out.
+        let mut file = one.clone();
+        file[28 + 10..28 + 12].fill(0xFF);
+        seal(&mut file[..47]);
+        file[AUDIO + 6..AUDIO + 14].copy_from_slice(&i64::MAX.to_le_bytes());
+        let mut last = file[AUDIO..].to_vec();
+        last[18] += 1;
+        seal(&mut last);
+        file[AUDIO + 5] = 0;
+        seal(&mut file[AUDIO..]);
+        assert_eq!(played("beyond", &[file, last].concat()), 2 * 12 * 960);
     }
 
     #[test]

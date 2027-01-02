@@ -164,6 +164,6 @@ fn several_inputs_and_failures() {
     let (out, err, ok) = info(&[fixture("")]);
     assert!(ok && err.is_empty(), "{err}");
     let titles: Vec<&str> = out.lines().filter(|l| l.starts_with('♪')).collect();
-    assert_eq!(titles.len(), 7, "{out}");
+    assert_eq!(titles.len(), 13, "{out}");
     assert!(titles[0].contains("Evil Song"), "{out}");
 }

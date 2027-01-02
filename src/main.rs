@@ -4,6 +4,7 @@ mod cover;
 mod decoder;
 mod info;
 mod ipc;
+mod mp4;
 mod ui;
 mod view;
 
